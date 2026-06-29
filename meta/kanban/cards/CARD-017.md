@@ -1,6 +1,6 @@
 # CARD-017: Ingestion worker scale-out + throughput
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P2
 **Category:** enabler
 **Estimate:** 2d
@@ -8,14 +8,14 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/017-worker-scaleout
-**Worktree:** ../codeatlas-card-017
+**Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-4
 **Depends on:** CARD-004
-**Review score:** —
+**Review score:** 8.8
 **Started:** 2026-06-29T18:03:00Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-29T18:55:32Z
+**Actual:** 0.1d
+**Merge commit:** 21a13a8
 **Blocked by:** —
 
 ## What to implement

@@ -1,15 +1,14 @@
-wave: 5
+wave: 6
 mode: interactive
-active:
-  - id: CARD-017
-    phase: implementation
-    branch: card/017-worker-scaleout
-    worktree: ../codeatlas-card-017
-    started: 2026-06-29T18:03:00Z
+status: pending_confirmation
+active: []
 completed_waves:
   - {wave: 1, cards: [CARD-001], smoke_test: pass}
   - {wave: 2, cards: [CARD-002, CARD-016], smoke_test: pass}
   - {wave: 3, cards: [CARD-003], smoke_test: pass}
   - {wave: 4, cards: [CARD-004], smoke_test: pass}
-  - {wave: 5a, cards: [CARD-005], smoke_test: pass}   # CARD-005 done; CARD-017 closes Wave 5
-last_updated: 2026-06-29T18:03:00Z
+  - {wave: 5, cards: [CARD-005, CARD-017], smoke_test: pass}
+next_wave:
+  wave: 6
+  cards: [CARD-006, CARD-010, CARD-012]   # all depend on CARD-005 (done); parallel
+last_updated: 2026-06-29T18:55:32Z
