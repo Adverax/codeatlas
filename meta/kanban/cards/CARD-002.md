@@ -68,4 +68,57 @@ Write gateway middleware that wraps the HTTP mux (or individual route groups). E
 
 ## Worktree notes
 
-—
+Implemented the Auth & Identity / JWT Gateway (COMP-005) in `internal/platform/auth/`
+as platform/cross-cutting code (NFR-007: no bounded-context imports). JWT is hand-rolled
+on the standard library (`crypto/hmac`, `crypto/rsa`, `crypto/sha256`) — no new module
+dependency, so `go test ./...` stays green without infra.
+
+Packages / surface:
+- `principal.go` — `Role` enum `{owner, member, viewer}` with hierarchy (ADR-0003);
+  `Principal{UserID, ProjectID, OrganizationID, Role}` (org_id is a plain attribute,
+  ADR-0002); context inject/extract (`NewContext`/`FromContext`); the FR-019 permission
+  predicate `Authorize(principal, projectID, minRole)` + `CanAccessProject`, returning
+  `ErrForbidden`.
+- `claims.go` — application `Claims` <-> on-wire JWT claims (`sub`, `org_id`, `project_id`,
+  `role`, `iss`, `iat`, `exp`); required-claim validation (`ErrInvalidClaims`).
+- `token.go` — `Issuer`/`Verifier` for HS256 and RS256 (RS256 preferred per ADR-0012).
+  Constant-time HMAC compare (`hmac.Equal`); algorithm pinned to the configured method to
+  defend against `alg:none`/HS-RS confusion; expiry enforced with configurable clock-skew
+  leeway. Sentinels: `ErrMalformedToken`, `ErrUnexpectedAlg`, `ErrInvalidSignature`,
+  `ErrTokenExpired`, `ErrInvalidIssuer`.
+- `middleware.go` — `Gateway(verifier, logger)` HTTP middleware: extracts the Bearer token,
+  validates, injects the principal; **401** on missing/invalid token (AC-057), never logs
+  the token (NFR-005). `RequireRole(min)` enforces role and returns **403** (AC-056).
+- `httperror.go` — structured JSON error envelope `{"error":{"code","message"}}` with
+  generic, non-leaking messages; `WriteUnauthorized`/`WriteForbidden` reusable by contexts.
+- `keys.go` — PEM key parsing and `Verifier/IssuerFromConfig` + `Configured` bridge to
+  `config.AuthConfig`.
+
+Config: added `AuthConfig` (signing_method, secret, private/public key PEM, issuer,
+token_ttl, clock_skew) to `internal/platform/config` with env wiring
+(`CODEATLAS_AUTH_*`) and validation; defaults (HS256, 1h TTL, 60s skew, no secret) keep
+existing config tests green and leave auth unconfigured unless a key is supplied.
+
+Server wiring (`app/server/server.go`): health/readiness probes stay public; a protected
+`/api/` subtree is mounted behind `auth.Gateway` only when a signing key is configured.
+No protected feature endpoints exist yet (later cards add them OpenAPI-first), so the
+gateway is a pure middleware and needs no OpenAPI spec/endpoint of its own. No token-issue
+(login) endpoint was added — credential verification needs a User store/migration that does
+not exist yet; `Issuer`/`IssuerFromConfig` are provided as the library that a later
+auth-endpoint card will expose contract-first.
+
+Tests: `go build ./...`, `go vet ./...`, `golangci-lint run` and `go test -race ./...` all
+green. auth package coverage 87.3% (28 subtests): token issue/verify round-trip (HS256 &
+RS256), expired, within-leeway, tampered, wrong-signature, wrong-issuer, malformed,
+`alg:none` and HS/RS confusion, missing/invalid claims, config-error paths; the FR-019
+`Authorize` predicate and role hierarchy; middleware 401 (no/invalid token) and 403
+(insufficient role) paths and principal propagation; config bridge round-trips.
+
+Scope note on ACs: AC-055/AC-056 (retrieval is filtered to the authorized project) and
+AC-081 (no secrets in chunks/LLM payloads) are owned by the Retrieval and Ingestion
+contexts, which are not yet implemented (only `doc.go` stubs). This card delivers the auth
+foundation those ACs depend on and proves the underlying rules at the unit level: AC-057
+(401 before any handler) is satisfied directly by `Gateway`; the AC-055/AC-056 project +
+role denial logic is satisfied by `Authorize`/`RequireRole` and tested here. The named
+`TestRetrieval_*` / `TestSecurity_*` tests belong to those downstream context cards and
+will consume this package's `FromContext` + `Authorize`.

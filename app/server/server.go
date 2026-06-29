@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sync/atomic"
 
+	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/platform/config"
 	"github.com/adverax/codeatlas/internal/platform/postgres"
 	"github.com/adverax/codeatlas/internal/platform/redisclient"
@@ -57,6 +58,23 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		}
 		writeStatus(w, http.StatusOK, "ready")
 	})
+
+	// Protected feature routes (added by later cards, OpenAPI-first) live behind
+	// the JWT gateway (ADR-0012). Health/readiness probes stay public above. The
+	// subtree is mounted only when auth key material is configured; the gateway
+	// authenticates every request reaching it and injects the verified principal.
+	if auth.Configured(cfg.Auth) {
+		verifier, err := auth.VerifierFromConfig(cfg.Auth)
+		if err != nil {
+			return err
+		}
+		protected := http.NewServeMux()
+		mux.Handle("/api/", auth.Gateway(verifier, logger)(protected))
+		logger.Info("auth gateway enabled",
+			slog.String("signing_method", cfg.Auth.SigningMethod))
+	} else {
+		logger.Warn("auth gateway disabled: no signing key configured; protected routes are not mounted")
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,

@@ -28,6 +28,7 @@ type Config struct {
 	DB    DBConfig    `yaml:"db"`
 	Redis RedisConfig `yaml:"redis"`
 	Relay RelayConfig `yaml:"relay"`
+	Auth  AuthConfig  `yaml:"auth"`
 	// WorkerPoolSize bounds the number of concurrently processed background jobs.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
 }
@@ -70,6 +71,28 @@ type RelayConfig struct {
 	BatchSize    int           `yaml:"batch_size"`
 }
 
+// AuthConfig configures the JWT gateway (ADR-0012). When neither Secret (HS256)
+// nor PublicKeyPEM (RS256) is supplied, authentication is unconfigured and the
+// server runs in health-only mode — no protected routes are mounted. Secrets and
+// keys are read from the environment and are never logged.
+type AuthConfig struct {
+	// SigningMethod is HS256 or RS256 (RS256 preferred for production so the
+	// verifier need not hold signing capability).
+	SigningMethod string `yaml:"signing_method"`
+	// Secret is the HMAC shared secret for HS256.
+	Secret string `yaml:"secret"`
+	// PrivateKeyPEM signs tokens for RS256 (issuer side).
+	PrivateKeyPEM string `yaml:"private_key_pem"`
+	// PublicKeyPEM verifies tokens for RS256 (gateway side).
+	PublicKeyPEM string `yaml:"public_key_pem"`
+	// Issuer is stamped on issued tokens and required to match on verification.
+	Issuer string `yaml:"issuer"`
+	// TokenTTL is the lifetime of issued tokens.
+	TokenTTL time.Duration `yaml:"token_ttl"`
+	// ClockSkew is the leeway allowed when checking token expiry.
+	ClockSkew time.Duration `yaml:"clock_skew"`
+}
+
 // Default returns a Config populated with sensible production-safe defaults.
 // DSN and Redis URL have no default and must be supplied via env or YAML.
 func Default() Config {
@@ -98,6 +121,12 @@ func Default() Config {
 		Relay: RelayConfig{
 			PollInterval: 500 * time.Millisecond,
 			BatchSize:    100,
+		},
+		Auth: AuthConfig{
+			SigningMethod: "HS256",
+			Issuer:        "codeatlas",
+			TokenTTL:      time.Hour,
+			ClockSkew:     60 * time.Second,
 		},
 		WorkerPoolSize: 10,
 	}
@@ -144,7 +173,15 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 
 	setString(&cfg.HTTP.Addr, getenv("CODEATLAS_HTTP_ADDR"))
 
+	setString(&cfg.Auth.SigningMethod, getenv("CODEATLAS_AUTH_SIGNING_METHOD"))
+	setString(&cfg.Auth.Secret, getenv("CODEATLAS_AUTH_SECRET"))
+	setString(&cfg.Auth.PrivateKeyPEM, getenv("CODEATLAS_AUTH_PRIVATE_KEY_PEM"))
+	setString(&cfg.Auth.PublicKeyPEM, getenv("CODEATLAS_AUTH_PUBLIC_KEY_PEM"))
+	setString(&cfg.Auth.Issuer, getenv("CODEATLAS_AUTH_ISSUER"))
+
 	for _, e := range []envDuration{
+		{"CODEATLAS_AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL},
+		{"CODEATLAS_AUTH_CLOCK_SKEW", &cfg.Auth.ClockSkew},
 		{"CODEATLAS_HTTP_READ_TIMEOUT", &cfg.HTTP.ReadTimeout},
 		{"CODEATLAS_HTTP_READ_HEADER_TIMEOUT", &cfg.HTTP.ReadHeaderTimeout},
 		{"CODEATLAS_HTTP_WRITE_TIMEOUT", &cfg.HTTP.WriteTimeout},
@@ -234,6 +271,27 @@ func (c Config) Validate() error {
 	}
 	if c.DB.MinConns > c.DB.MaxConns {
 		return fmt.Errorf("config: db.min_conns (%d) must not exceed db.max_conns (%d)", c.DB.MinConns, c.DB.MaxConns)
+	}
+	if err := c.Auth.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validate enforces the auth invariants. Key material is optional (an
+// unconfigured gateway is a valid health-only deployment), but the signing
+// method must be known and the timing values sane.
+func (a AuthConfig) validate() error {
+	switch a.SigningMethod {
+	case "HS256", "RS256":
+	default:
+		return fmt.Errorf("config: auth.signing_method must be HS256 or RS256, got %q", a.SigningMethod)
+	}
+	if a.TokenTTL <= 0 {
+		return fmt.Errorf("config: auth.token_ttl must be > 0, got %s", a.TokenTTL)
+	}
+	if a.ClockSkew < 0 {
+		return fmt.Errorf("config: auth.clock_skew must be >= 0, got %s", a.ClockSkew)
 	}
 	return nil
 }
