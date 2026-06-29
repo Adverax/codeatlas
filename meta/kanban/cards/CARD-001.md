@@ -1,6 +1,6 @@
 # CARD-001: Platform foundation & modular-monolith skeleton
 
-**Status:** ready
+**Status:** done
 **Priority:** P1
 **Category:** enabler
 **Estimate:** 3d
@@ -11,11 +11,11 @@
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** —
-**Review score:** —
-**Started:** —
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Review score:** 8.0
+**Started:** 2026-06-29T09:36:17Z
+**Closed:** 2026-06-29T10:15:48Z
+**Actual:** 0.1d
+**Merge commit:** d9f2675
 **Blocked by:** —
 
 ## What to implement
