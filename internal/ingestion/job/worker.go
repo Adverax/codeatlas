@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -91,10 +92,44 @@ func (w *Worker) Run(ctx context.Context) error {
 
 // process runs one claimed job with a heartbeat keeping the claim alive. A
 // retryable error nacks the job back to the queue; success (terminal job) acks it.
+//
+// JobStarted/JobFinished gauge calls are balanced via defer so the gauges are
+// correct on every exit path (normal return, error return, and panic). A
+// job-level panic (in the orchestration steps: clone, detect, complete) is
+// recovered here — it is logged, the claim is nacked so the janitor can
+// re-queue it, and the worker loop continues so sibling workers are unaffected.
 func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 	if w.metrics != nil {
 		w.metrics.JobStarted()
 	}
+	// acked tracks the terminal outcome so the deferred JobFinished call carries
+	// the right label on every exit path.
+	acked := false
+	defer func() {
+		if w.metrics != nil {
+			w.metrics.JobFinished(acked)
+		}
+	}()
+	// Job-level panic recovery (second defer; runs before the JobFinished defer
+	// above due to LIFO ordering). A panic propagated from orchestrator.Run
+	// (clone / detect.Walk / CreateSnapshot / complete) must not crash the worker
+	// process or its sibling workers. We recover, log with the job id (no
+	// secrets), nack the claim so it is re-queued by the janitor (ADR-0015), and
+	// allow the worker loop to continue.
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("job-level panic recovered; requeueing",
+				slog.String("job_id", claim.JobID),
+				slog.Any("panic", fmt.Sprintf("%v", r)))
+			nackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if nerr := w.queue.Nack(nackCtx, claim); nerr != nil {
+				w.logger.Error("nack after panic failed",
+					slog.String("job_id", claim.JobID), slog.Any("error", nerr))
+			}
+		}
+	}()
+
 	hbCtx, stopHB := context.WithCancel(ctx)
 	defer stopHB()
 	go w.beat(hbCtx, claim)
@@ -103,9 +138,6 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 	stopHB()
 
 	if err != nil {
-		if w.metrics != nil {
-			w.metrics.JobFinished(false)
-		}
 		w.logger.Error("job processing failed; requeueing",
 			slog.String("job_id", claim.JobID), slog.Any("error", err))
 		// WithoutCancel so the nack still runs after ctx is cancelled (shutdown),
@@ -117,9 +149,7 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 		}
 		return
 	}
-	if w.metrics != nil {
-		w.metrics.JobFinished(true)
-	}
+	acked = true
 	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if aerr := w.queue.Ack(ackCtx, claim); aerr != nil {
@@ -128,6 +158,16 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 }
 
 func (w *Worker) beat(ctx context.Context, claim queue.Claim) {
+	// A panic in Heartbeat (or in the ticker machinery) must not crash the
+	// worker process; the job's claim will simply lapse and the janitor reclaims
+	// it (ADR-0015). Log and let the goroutine exit cleanly.
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("heartbeat panic recovered",
+				slog.String("job_id", claim.JobID),
+				slog.Any("panic", fmt.Sprintf("%v", r)))
+		}
+	}()
 	ticker := time.NewTicker(w.heartbeat)
 	defer ticker.Stop()
 	for {

@@ -1,0 +1,79 @@
+version: 1
+generated_at: "2026-06-29T18:37:22Z"
+target: "card/017-worker-scaleout (CARD-017 cycle 2)"
+overall_score: 8.8
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/ingestion/job/worker.go"
+    - "internal/ingestion/job/orchestrator.go"
+    - "internal/ingestion/embed/embed.go"
+    - "internal/ingestion/embed/limiter.go"
+    - "internal/platform/config/config.go"
+    - "app/worker/worker.go"
+    - "app/worker/poolmetrics.go"
+    - "internal/ingestion/job/worker_panic_test.go"
+    - "internal/ingestion/job/scaleout_test.go"
+    - "internal/ingestion/job/pool_shutdown_test.go"
+    - "internal/ingestion/embed/limiter_test.go"
+    - "internal/platform/config/config_test.go"
+  not_reached: []
+  confidence: high
+metrics:
+  diff: { files: 13, added: 874, removed: 54 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/job/orchestrator.go"]
+  cochange_missing: []
+  build: pass
+  vet: pass
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/worker.go
+    line: 119
+    title: "Panic-recovery defer is not itself panic-safe"
+    description: |
+      The deferred recover() in process() performs logging and a Nack inside the
+      recovery block. If w.logger or w.queue.Nack panics, the new panic escapes
+      process() (only the outer JobFinished defer remains, which does not recover)
+      and crashes the worker loop — the exact failure mode this defer exists to
+      prevent. Low probability but defeats the guarantee under a misbehaving
+      logger/queue adapter.
+    suggestion: |
+      Wrap the Nack/log inside the recover block in its own recover, or move the
+      Nack behind a small helper that recovers internally.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/platform/config/config_test.go
+    line: 146
+    title: "New embedding validation rules untested"
+    description: |
+      The cycle-1 fix added Validate() rules for embedding.batch_size,
+      embedding.concurrency, embedding.max_retries and worker_file_concurrency
+      (config.go:326-340), but the validation table test (config_test.go:146-157)
+      has no case asserting these reject <=0. The new behaviour is unverified.
+    suggestion: |
+      Add table cases: zero embedding.batch_size / concurrency / max_retries and
+      zero worker_file_concurrency, each expecting an error.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

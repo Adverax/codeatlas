@@ -1,0 +1,122 @@
+version: 1
+generated_at: "2026-06-29T18:25:10Z"
+target: "card/017-worker-scaleout (worktree codeatlas-card-017) vs main"
+overall_score: 8.0
+risk_level: low
+review_lane: deep
+reviewer: forge:review
+coverage:
+  read:
+    - internal/ingestion/job/orchestrator.go
+    - internal/ingestion/job/worker.go
+    - internal/ingestion/embed/embed.go
+    - internal/ingestion/embed/limiter.go
+    - internal/ingestion/embed/limiter_test.go
+    - internal/ingestion/job/scaleout_test.go
+    - internal/ingestion/job/pool_shutdown_test.go
+    - app/worker/worker.go
+    - app/worker/poolmetrics.go
+    - internal/platform/config/config.go
+    - internal/observability/metrics/metrics.go
+    - internal/ingestion/job/job.go
+  not_reached:
+    - internal/ingestion/queue/ (Redis Lua claim — assumed unchanged from CARD-004)
+    - meta/architecture/decisions/adr/ADR-0015 (read via card summary only)
+  confidence: high
+metrics:
+  diff: { files: 12, added: 874, removed: 54 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/job/orchestrator.go"]
+  cochange_missing: []
+root_causes:
+  - id: RC-1
+    title: "Panic recovery / resource cleanup not guaranteed via defer on the job-level + limiter paths"
+    finding_ids: [F-001, F-002]
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/worker.go
+    line: 94
+    title: "No panic recovery around job-level orchestration; metrics inc/dec not deferred"
+    description: |
+      processFile recovers per-file panics, but a panic in the job-level steps of
+      Orchestrator.Run (clone, detect.Walk, snapshots.CreateSnapshot, complete) is
+      unrecovered. It propagates through Worker.process (which has no recover) and the
+      app/worker goroutine (no recover), crashing the whole worker process and taking
+      all >=10 in-flight jobs down with it. Because JobStarted/JobFinished are plain
+      calls (not deferred), such a panic also skips JobFinished, leaking the
+      active_workers/inflight_jobs gauges. Largely pre-existing from CARD-004, but the
+      new pool + gauges amplify the blast radius.
+    suggestion: |
+      Wrap the body of Worker.process in a deferred recover that logs, nacks the claim,
+      and calls metrics.JobFinished(false); make JobFinished a deferred call so the
+      gauge always balances.
+    confidence: medium
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/embed/embed.go
+    line: 295
+    title: "Limiter slot released without defer — leaks a permit if provider.Embed panics"
+    description: |
+      In embedBatchWithRetry the global CallLimiter is Acquired then Released with a
+      plain call after provider.Embed. Normal and error paths are fine (no early
+      return between Acquire and Release), but a panic in provider.Embed skips Release
+      and permanently consumes a slot from the process-wide cap. errgroup does not
+      recover, so a panic crashes the process anyway, but the non-deferred release is
+      fragile.
+    suggestion: |
+      Acquire then `defer g.opts.Limiter.Release()` inside a small closure scoped to
+      the single attempt, or release in a deferred func guarded by an acquired flag.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/orchestrator.go
+    line: 300
+    title: "Mutex held across SaveOutcome DB write serialises per-file persistence"
+    description: |
+      The heavy chunk/embed/store work (indexer.Index) correctly runs outside the
+      lock, but recordIndexed/recordFailure/recordSkip run entirely under mu, so the
+      per-file SaveOutcome DB round-trip is serialised across the whole job. This is
+      intentional for DB single-writer safety and is NOT a deadlock (SaveOutcome does
+      not re-enter), but a slow DB serialises all files even after their parallel work
+      is done, capping intra-job throughput (NFR-001).
+    suggestion: |
+      Consider mutating the in-memory aggregate + building the event under mu, then
+      releasing mu before the SaveOutcome network call, relying on the existing
+      owner-fence/ErrLostClaim guard for DB single-writer correctness. Measure first.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/platform/config/config.go
+    line: 324
+    title: "Embedding batch_size/concurrency/max_retries not validated > 0"
+    description: |
+      WorkerFileConcurrency and WorkerPoolSize are validated > 0 and MaxConcurrency is
+      intentionally unbounded (<=0 = unlimited). But Embedding.BatchSize, Concurrency
+      and MaxRetries are not validated; they rely solely on embed.Options.normalized()
+      to repair non-positive values. Safe today, but a future caller bypassing
+      normalize would get degenerate behavior.
+    suggestion: |
+      Add embedding.batch_size and embedding.concurrency to the positiveInts map (or
+      document that normalize is the single source of repair).
+    confidence: high
+    source: static
+    root_cause: null
+    status: open

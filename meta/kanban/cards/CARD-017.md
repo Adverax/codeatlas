@@ -107,3 +107,14 @@ cross-context imports — only platform + observability). The infra-dependent AC
 (AC-077 full 100k-LOC clone, AC-084 with real queue) are exercised here as
 infra-free unit/throughput proofs per the card's "do NOT actually index 100k LOC"
 guidance.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration, +loadtest) + `go test` + `-race ./internal/ingestion/... ./app/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 8.0** — DEEP concurrency lane. All 6 invariants verified intact (mutex serialises shared mutation, exactly-once lifecycle events, per-file isolation, secret gate, clean ErrLostClaim abort, no deadlock; rate cap process-wide; goleak clean). 1 important: job-level panics unrecovered → crash whole pool + drift gauges. → fix.
+- **Review 2/3 — 8.8** — resolved. crit 0, imp 0. Deferred recover keeps the loop alive + nacks the claim (idempotent terminal guard prevents double-run); JobFinished deferred (gauges balanced); deferred limiter release; embedding knobs validated.
+- **Severity gate:** 8.8 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** AC-077/AC-084 are NFR LOAD benchmarks (100k-LOC ≤15min; 10 concurrent within 2×, no contamination). Named functions `BenchIngestion_100kLOCWithin15Min` / `BenchIngestion_10ConcurrentProjectsNoContamination` added under `//go:build loadtest` (run with real infra/perf env). CI-lane evidence: infra-free proxies — serial→parallel ~7.4× throughput test + 10-worker distinct-claim/no-contamination test + global-rate-cap probe + goleak.
+- **Deferred minors (follow-up):** make the panic-recovery defer itself panic-safe (recover inside the nack/log helper); add config-validation test cases for the new embedding/worker_file_concurrency >0 checks; measure whether holding mu across SaveOutcome caps NFR-001 throughput before relaxing the lock.

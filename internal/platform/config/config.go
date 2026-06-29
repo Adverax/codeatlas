@@ -321,12 +321,17 @@ func (c Config) Validate() error {
 		}
 	}
 
+	// embedding.max_concurrency is intentionally excluded: a value <= 0 disables
+	// the global concurrent-call cap (unlimited), which is valid in development.
 	positiveInts := map[string]int{
-		"db.max_conns":            c.DB.MaxConns,
-		"redis.pool_size":         c.Redis.PoolSize,
-		"relay.batch_size":        c.Relay.BatchSize,
-		"worker_pool_size":        c.WorkerPoolSize,
-		"worker_file_concurrency": c.WorkerFileConcurrency,
+		"db.max_conns":             c.DB.MaxConns,
+		"redis.pool_size":          c.Redis.PoolSize,
+		"relay.batch_size":         c.Relay.BatchSize,
+		"worker_pool_size":         c.WorkerPoolSize,
+		"worker_file_concurrency":  c.WorkerFileConcurrency,
+		"embedding.batch_size":     c.Embedding.BatchSize,
+		"embedding.concurrency":    c.Embedding.Concurrency,
+		"embedding.max_retries":    c.Embedding.MaxRetries,
 	}
 	for name, v := range positiveInts {
 		if v <= 0 {

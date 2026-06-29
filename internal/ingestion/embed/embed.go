@@ -281,20 +281,11 @@ func (g *Generator) embedBatchWithRetry(ctx context.Context, texts []string) ([]
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// Acquire the GLOBAL provider-call budget (if configured) only around the
-		// actual call — NOT during the backoff sleep above — so a backing-off batch
-		// frees its slot for another batch/file/job (ADR-0015 provider rate cap).
-		if g.opts.Limiter != nil {
-			if err := g.opts.Limiter.Acquire(ctx); err != nil {
-				return nil, err
-			}
-		}
-		callCtx, cancel := context.WithTimeout(ctx, g.opts.CallTimeout)
-		vecs, err := g.provider.Embed(callCtx, texts)
-		cancel()
-		if g.opts.Limiter != nil {
-			g.opts.Limiter.Release()
-		}
+		// embedBatchAttempt acquires/releases the global call budget inside its
+		// own function scope so the permit is always returned — panic, error, or
+		// success — via defer. Acquisition is NOT held during the backoff above so
+		// a retrying batch frees its slot for other batches/files/jobs (ADR-0015).
+		vecs, err := g.embedBatchAttempt(ctx, texts)
 		if err == nil {
 			return vecs, nil
 		}
@@ -309,6 +300,21 @@ func (g *Generator) embedBatchWithRetry(ctx context.Context, texts []string) ([]
 		}
 	}
 	return nil, fmt.Errorf("embed: provider failed after %d attempts: %w", g.opts.MaxRetries+1, lastErr)
+}
+
+// embedBatchAttempt makes a single provider call. The global call-budget slot (if
+// configured) is acquired on entry and released via defer so a panic in Embed
+// cannot permanently strand a permit from the process-wide cap (ADR-0015).
+func (g *Generator) embedBatchAttempt(ctx context.Context, texts []string) ([][]float32, error) {
+	if g.opts.Limiter != nil {
+		if err := g.opts.Limiter.Acquire(ctx); err != nil {
+			return nil, err
+		}
+		defer g.opts.Limiter.Release()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, g.opts.CallTimeout)
+	defer cancel()
+	return g.provider.Embed(callCtx, texts)
 }
 
 // NonRetryableError wraps a provider failure that must not be retried (e.g. a 4xx
