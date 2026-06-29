@@ -1,6 +1,6 @@
 # CARD-002: Auth & identity / JWT gateway
 
-**Status:** ready
+**Status:** done
 **Priority:** P1
 **Category:** enabler
 **Estimate:** 2d
@@ -11,11 +11,11 @@
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-001
-**Review score:** —
-**Started:** —
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Review score:** 8.5
+**Started:** 2026-06-29T11:31:31Z
+**Closed:** 2026-06-29T11:49:24Z
+**Actual:** 0.1d
+**Merge commit:** 5498c86
 **Blocked by:** —
 
 ## What to implement
