@@ -1,21 +1,21 @@
 # Kanban Board
 
-_Generated: 2026-06-29 · 17 cards · Wave 2 of 8 complete_
+_Generated: 2026-06-29 · 17 cards · Wave 3 of 8 complete_
 
-## done (3)
+## done (4)
 
 | Card | Title | Pri | Cat | Est | Actual | Score | Merge |
 |------|-------|-----|-----|-----|--------|-------|-------|
 | CARD-001 | Platform foundation & modular-monolith skeleton | P1 | enabler | 3d | 0.1d | 8.0 | d9f2675 |
 | CARD-002 | Auth & identity / JWT gateway | P1 | enabler | 2d | 0.1d | 8.5 | 5498c86 |
 | CARD-016 | Platform Observability | P2 | enabler | 3d | 0.1d | 8.5 | 87ceb8f |
+| CARD-003 | Project Management context | P1 | feature | 3d | 0.1d | 9.0 | a009222 |
 
-## ready (14)
+## ready (13)
 
 | Card | Title | Pri | Cat | Est | Skill | Depends on |
 |------|-------|-----|-----|-----|-------|------------|
-| CARD-003 | Project Management context | P1 | feature | 3d | golang-pro | CARD-001 ✓, CARD-002 ✓ |
-| CARD-004 | Ingestion pipeline core | P1 | enabler | 3d | golang-pro | CARD-001 ✓, CARD-003 |
+| CARD-004 | Ingestion pipeline core | P1 | enabler | 3d | golang-pro | CARD-001 ✓, CARD-003 ✓ |
 | CARD-005 | Chunking & embeddings (text) + chunk store | P1 | feature | 3d | golang-pro | CARD-004 |
 | CARD-006 | Vector retrieval + query + context assembler | P1 | feature | 3d | golang-pro | CARD-005 |
 | CARD-007 | Answer generation + LLM ACL + citations | P1 | feature | 3d | golang-pro | CARD-006 |
@@ -33,4 +33,5 @@ _Generated: 2026-06-29 · 17 cards · Wave 2 of 8 complete_
 
 - **Wave 1** ✓ — CARD-001 (d9f2675, 8.0)
 - **Wave 2** ✓ — CARD-002 (5498c86, 8.5), CARD-016 (87ceb8f, 8.5)
-- **Wave 3** (next) — CARD-003 Project Management (unblocked by CARD-001 ✓ + CARD-002 ✓)
+- **Wave 3** ✓ — CARD-003 (a009222, 9.0)
+- **Wave 4** (next) — CARD-004 Ingestion pipeline core (unblocked by CARD-001 ✓ + CARD-003 ✓)

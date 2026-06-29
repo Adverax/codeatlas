@@ -1,6 +1,6 @@
 # CARD-003: Project Management context
 
-**Status:** ready
+**Status:** done
 **Priority:** P1
 **Category:** feature
 **Estimate:** 3d
@@ -11,11 +11,11 @@
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-001, CARD-002
-**Review score:** —
-**Started:** —
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Review score:** 9.0
+**Started:** 2026-06-29T12:22:57Z
+**Closed:** 2026-06-29T13:18:44Z
+**Actual:** 0.1d
+**Merge commit:** a009222
 **Blocked by:** —
 
 ## What to implement

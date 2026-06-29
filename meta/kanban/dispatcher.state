@@ -1,4 +1,4 @@
-wave: 3
+wave: 4
 mode: interactive
 status: pending_confirmation
 active: []
@@ -9,7 +9,10 @@ completed_waves:
   - wave: 2
     cards: [CARD-002, CARD-016]
     smoke_test: pass
+  - wave: 3
+    cards: [CARD-003]
+    smoke_test: pass
 next_wave:
-  wave: 3
-  cards: [CARD-003]
-last_updated: 2026-06-29T12:18:12Z
+  wave: 4
+  cards: [CARD-004]
+last_updated: 2026-06-29T13:18:44Z
