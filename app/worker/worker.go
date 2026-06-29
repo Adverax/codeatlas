@@ -17,9 +17,13 @@ import (
 	"time"
 
 	"github.com/adverax/codeatlas/internal/ingestion/clone"
+	"github.com/adverax/codeatlas/internal/ingestion/embed"
+	"github.com/adverax/codeatlas/internal/ingestion/index"
 	"github.com/adverax/codeatlas/internal/ingestion/job"
 	"github.com/adverax/codeatlas/internal/ingestion/jobpg"
+	"github.com/adverax/codeatlas/internal/ingestion/parse"
 	"github.com/adverax/codeatlas/internal/ingestion/queue"
+	chunkstore "github.com/adverax/codeatlas/internal/ingestion/store"
 	"github.com/adverax/codeatlas/internal/observability/collector"
 	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/config"
@@ -186,10 +190,45 @@ func buildOrchestrator(_ context.Context, cfg config.Config, pool *pgxpool.Pool,
 		Credentials: resolver,
 		Exclusions:  store,
 		Connections: store,
-		Indexer:     job.NopIndexer{},
+		Indexer:     buildIndexer(cfg, pool, logger),
 		Snapshots:   store,
 		Observer:    col,
 	})
+}
+
+// buildIndexer assembles the real chunk→embed→store pipeline (CARD-005) that fills
+// the Indexer seam. The embedding provider is the EXT-003 REST adapter when an
+// endpoint is configured; otherwise a deterministic local embedder is used so the
+// pipeline runs end to end in development without an external API.
+func buildIndexer(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger) job.Indexer {
+	chunks := chunkstore.New(pool)
+
+	var provider embed.Provider
+	if cfg.Embedding.Endpoint != "" {
+		rest, err := embed.NewRESTProvider(embed.RESTOptions{
+			Endpoint: cfg.Embedding.Endpoint,
+			APIKey:   cfg.Embedding.APIKey,
+			Model:    cfg.Embedding.Model,
+			Timeout:  cfg.Embedding.CallTimeout,
+		})
+		if err != nil {
+			logger.Error("invalid embedding provider config; using local embedder", slog.Any("error", err))
+			provider = embed.NewHashEmbedder()
+		} else {
+			provider = rest
+		}
+	} else {
+		logger.Warn("CODEATLAS_EMBEDDING_ENDPOINT unset; using deterministic local embedder (not for production retrieval)")
+		provider = embed.NewHashEmbedder()
+	}
+
+	generator := embed.NewGenerator(provider, chunks, embed.Options{
+		BatchSize:   cfg.Embedding.BatchSize,
+		Concurrency: cfg.Embedding.Concurrency,
+		CallTimeout: cfg.Embedding.CallTimeout,
+		MaxRetries:  cfg.Embedding.MaxRetries,
+	})
+	return index.New(parse.New(parse.Options{}), generator, chunks)
 }
 
 // failClosedResolver is used when no encryption key is configured: every resolve

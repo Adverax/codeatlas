@@ -24,11 +24,12 @@ type Config struct {
 	// LogLevel is one of debug, info, warn, error.
 	LogLevel string `yaml:"log_level"`
 
-	HTTP  HTTPConfig  `yaml:"http"`
-	DB    DBConfig    `yaml:"db"`
-	Redis RedisConfig `yaml:"redis"`
-	Relay RelayConfig `yaml:"relay"`
-	Auth  AuthConfig  `yaml:"auth"`
+	HTTP      HTTPConfig      `yaml:"http"`
+	DB        DBConfig        `yaml:"db"`
+	Redis     RedisConfig     `yaml:"redis"`
+	Relay     RelayConfig     `yaml:"relay"`
+	Auth      AuthConfig      `yaml:"auth"`
+	Embedding EmbeddingConfig `yaml:"embedding"`
 	// WorkerPoolSize bounds the number of concurrently processed background jobs.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
 	// WorkerMetricsAddr is the TCP address the worker process listens on for
@@ -102,6 +103,29 @@ type AuthConfig struct {
 	ClockSkew time.Duration `yaml:"clock_skew"`
 }
 
+// EmbeddingConfig configures the EXT-003 embedding-model adapter (COMP-013).
+// When Endpoint is empty the worker falls back to a deterministic local embedder
+// so the chunk→embed→store pipeline runs without an external API in development;
+// production sets Endpoint, Model and APIKey. The APIKey is read from the
+// environment and is never logged.
+type EmbeddingConfig struct {
+	// Endpoint is the embeddings API URL. Empty disables the REST adapter and uses
+	// the local hash embedder.
+	Endpoint string `yaml:"endpoint"`
+	// APIKey is the bearer token for the embeddings API (optional; never logged).
+	APIKey string `yaml:"api_key"`
+	// Model is the embedding model identifier.
+	Model string `yaml:"model"`
+	// BatchSize bounds how many chunk texts are sent per EXT-003 call.
+	BatchSize int `yaml:"batch_size"`
+	// Concurrency caps how many embedding batches run at once.
+	Concurrency int `yaml:"concurrency"`
+	// CallTimeout bounds a single EXT-003 call.
+	CallTimeout time.Duration `yaml:"call_timeout"`
+	// MaxRetries is the number of additional attempts after a transient failure.
+	MaxRetries int `yaml:"max_retries"`
+}
+
 // Default returns a Config populated with sensible production-safe defaults.
 // DSN and Redis URL have no default and must be supplied via env or YAML.
 func Default() Config {
@@ -136,6 +160,13 @@ func Default() Config {
 			Issuer:        "codeatlas",
 			TokenTTL:      time.Hour,
 			ClockSkew:     60 * time.Second,
+		},
+		Embedding: EmbeddingConfig{
+			Model:       "text-embedding-3-small",
+			BatchSize:   64,
+			Concurrency: 4,
+			CallTimeout: 30 * time.Second,
+			MaxRetries:  3,
 		},
 		WorkerPoolSize:    10,
 		WorkerMetricsAddr: ":9091",
@@ -192,6 +223,10 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 
 	setString(&cfg.ProjectsEncryptionKey, getenv("CODEATLAS_PROJECTS_ENCRYPTION_KEY"))
 
+	setString(&cfg.Embedding.Endpoint, getenv("CODEATLAS_EMBEDDING_ENDPOINT"))
+	setString(&cfg.Embedding.APIKey, getenv("CODEATLAS_EMBEDDING_API_KEY"))
+	setString(&cfg.Embedding.Model, getenv("CODEATLAS_EMBEDDING_MODEL"))
+
 	for _, e := range []envDuration{
 		{"CODEATLAS_AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL},
 		{"CODEATLAS_AUTH_CLOCK_SKEW", &cfg.Auth.ClockSkew},
@@ -206,6 +241,7 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_REDIS_READ_TIMEOUT", &cfg.Redis.ReadTimeout},
 		{"CODEATLAS_REDIS_WRITE_TIMEOUT", &cfg.Redis.WriteTimeout},
 		{"CODEATLAS_RELAY_POLL_INTERVAL", &cfg.Relay.PollInterval},
+		{"CODEATLAS_EMBEDDING_CALL_TIMEOUT", &cfg.Embedding.CallTimeout},
 	} {
 		if err := setDuration(e.target, getenv(e.key)); err != nil {
 			return fmt.Errorf("env %s: %w", e.key, err)
@@ -218,6 +254,9 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_REDIS_POOL_SIZE", &cfg.Redis.PoolSize},
 		{"CODEATLAS_RELAY_BATCH_SIZE", &cfg.Relay.BatchSize},
 		{"CODEATLAS_WORKER_POOL_SIZE", &cfg.WorkerPoolSize},
+		{"CODEATLAS_EMBEDDING_BATCH_SIZE", &cfg.Embedding.BatchSize},
+		{"CODEATLAS_EMBEDDING_CONCURRENCY", &cfg.Embedding.Concurrency},
+		{"CODEATLAS_EMBEDDING_MAX_RETRIES", &cfg.Embedding.MaxRetries},
 	} {
 		if err := setInt(e.target, getenv(e.key)); err != nil {
 			return fmt.Errorf("env %s: %w", e.key, err)

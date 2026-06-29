@@ -1,0 +1,120 @@
+//go:build integration
+
+package store_test
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/adverax/codeatlas/internal/ingestion/chunk"
+	"github.com/adverax/codeatlas/internal/ingestion/embed"
+	"github.com/adverax/codeatlas/internal/ingestion/store"
+	"github.com/adverax/codeatlas/internal/platform/migrate"
+)
+
+func connectDB(t *testing.T) (*pgxpool.Pool, context.Context) {
+	t.Helper()
+	dsn := os.Getenv("CODEATLAS_DB_DSN")
+	if dsn == "" {
+		t.Skip("CODEATLAS_DB_DSN not set; skipping store integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := migrate.Up(ctx, pool, nil); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	return pool, ctx
+}
+
+func embeddedChunk(t *testing.T, projectID, content string) chunk.Chunk {
+	t.Helper()
+	c, err := chunk.New(chunk.Params{
+		ProjectID: projectID, Content: content, Type: chunk.TypeText,
+		FilePath: "f.txt", Language: "text", StartLine: 1, EndLine: 2,
+	})
+	if err != nil {
+		t.Fatalf("chunk.New: %v", err)
+	}
+	vec := embed.NewHashEmbedder()
+	out, _ := vec.Embed(context.Background(), []string{content})
+	embedded, err := c.Embed(out[0])
+	if err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	return embedded
+}
+
+// TestIntegration_StoreChunkAndReadBack stores a chunk+embedding in pgvector and
+// reads the embedding back via the reuse lookup, then proves reuse (idempotent
+// re-save) and the INV-006 audit (zero chunks without an embedding).
+func TestIntegration_StoreChunkAndReadBack(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+
+	projectID := uuid.NewString()
+	jobID := uuid.NewString()
+	c := embeddedChunk(t, projectID, "hello pgvector world")
+
+	created, err := s.SaveChunk(ctx, jobID, c)
+	if err != nil {
+		t.Fatalf("SaveChunk: %v", err)
+	}
+	if !created {
+		t.Fatal("first SaveChunk should report created=true")
+	}
+
+	vec, found, err := s.FindEmbedding(ctx, projectID, c.ContentHash())
+	if err != nil {
+		t.Fatalf("FindEmbedding: %v", err)
+	}
+	if !found {
+		t.Fatal("stored chunk not found by content_hash")
+	}
+	if len(vec) != embed.Dim {
+		t.Fatalf("read-back vector dim = %d, want %d", len(vec), embed.Dim)
+	}
+
+	// Re-saving the same content (e.g. a reindex under a new job) creates no new
+	// chunk row (NFR-006) but links membership.
+	jobID2 := uuid.NewString()
+	created2, err := s.SaveChunk(ctx, jobID2, c)
+	if err != nil {
+		t.Fatalf("second SaveChunk: %v", err)
+	}
+	if created2 {
+		t.Fatal("reindex SaveChunk should report created=false (reuse)")
+	}
+
+	n, err := s.CountChunksByProject(ctx, projectID)
+	if err != nil {
+		t.Fatalf("CountChunksByProject: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("project chunk count = %d, want 1 (zero duplicate chunks)", n)
+	}
+
+	missing, err := s.CountChunksMissingEmbedding(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CountChunksMissingEmbedding: %v", err)
+	}
+	if missing != 0 {
+		t.Fatalf("%d chunks without an embedding, want 0 (INV-006)", missing)
+	}
+
+	if c1, _ := s.CountChunksByJob(ctx, jobID); c1 != 1 {
+		t.Fatalf("job1 member count = %d, want 1", c1)
+	}
+	if c2, _ := s.CountChunksByJob(ctx, jobID2); c2 != 1 {
+		t.Fatalf("job2 member count = %d, want 1", c2)
+	}
+}

@@ -102,4 +102,57 @@ On completion of all files, call `CompleteIngestion` which creates the snapshot 
 
 ## Worktree notes
 
-—
+### Implementation (text-level chunking + embeddings + chunk store)
+
+Filled the `internal/ingestion/job.Indexer` seam (CARD-004's NopIndexer) with a real
+chunk→embed→store pipeline. All work stays inside CTX-002 + internal/platform +
+internal/observability (NFR-007 / `make archcheck` passes).
+
+- **Domain — `internal/ingestion/chunk`** (AGG-003): pure Chunk aggregate.
+  `content_hash = SHA-256(content + chunk_type + symbol_name)` (ADR-0005). `Embed`
+  enforces INV-006 (exactly one, non-empty embedding); `Set` enforces INV-007 (no
+  duplicate content_hash). Property tests for INV-006 and INV-007.
+- **Parser & Chunker — `internal/ingestion/parse`** (COMP-012, FR-003/004): Markdown
+  by section preserving the heading path ("README.md > Getting Started > Database
+  Setup"), YAML front-matter validated (malformed → parser=markdown error, AC-010);
+  SQL text-level with migration-order metadata; everything else (Go/Java/Python/…)
+  via the ≤512-token bounded splitter with token overlap. Tests cover heading-path,
+  size/overlap/boundary (AC-011), SQL order (AC-008 metadata), empty/whitespace.
+- **Embedding Generator — `internal/ingestion/embed`** (COMP-013, EXT-003): `Provider`
+  port + OpenAI-compatible REST adapter; `Generator` does per-chunk reuse via a
+  `Lookup` port (content_hash hit → no EXT-003 call), batched calls under a
+  concurrency cap (errgroup), per-call timeouts, bounded retries with backoff+jitter,
+  4xx→non-retryable. `HashEmbedder` is a deterministic local fallback for dev/tests.
+  Tests: reuse (0 calls), partial reuse, dedup, retry/exhaust/non-retryable, batch
+  size, cancellation.
+- **Chunk & Snapshot Repository — `internal/ingestion/store`** (COMP-014): pgx adapter.
+  Content-addressed `ingestion_chunks` with `UNIQUE(project_id, content_hash)` (INV-007)
+  and inline NOT NULL `vector(1536)` (INV-006); `ingestion_chunk_members(job_id,
+  chunk_id)` links chunks to a job's snapshot (snapshot.job_id), so reuse links the
+  existing row instead of copying it. Upsert returns created-vs-reused. Integration
+  test (`integration` tag) stores a chunk+embedding in pgvector and reads it back,
+  asserting reuse + zero-duplicate + INV-006 audit.
+- **Migration `0005_chunks`** (up/down): chunks + members tables, `(project_id,
+  content_hash)` lookup index, and an **HNSW** index `vector_cosine_ops` on the
+  embedding (ADR-0013) for CARD-006 vector search. FTS/hybrid tuning left to CARD-008.
+- **Indexer — `internal/ingestion/index`** implements `job.Indexer`: chunk → dedup
+  (chunk.Set) → embed/reuse → persist, mapping failures to FileFailed parser labels
+  (markdown/sql/text for parse, **embedding** for EXT-003 — AC-048, store for persist).
+  Wired in `app/worker` replacing `NopIndexer`; REST provider from new
+  `config.EmbeddingConfig`, local HashEmbedder when `CODEATLAS_EMBEDDING_ENDPOINT`
+  unset. Orchestrator's per-file isolation + secret-gate (INV-008) left intact.
+  Tests: AC-049 reuse, AC-050 regenerate, AC-082/NFR-006 idempotent reindex (0 new
+  chunks, 0 EXT-003 calls), every-chunk-one-embedding, AC-010, AC-048.
+
+Reuse model note: chunks are content-addressed per project; a re-index of the same
+commit produces a new job_id whose members point at the existing chunk rows — zero new
+chunk rows and zero new embedding calls (NFR-006). "Chunks in snapshot S" =
+members WHERE job_id = S.job_id.
+
+### Results
+- `go build ./...` and `go build -tags=integration ./...`: OK
+- `go test ./...`: 24 packages OK (unit + property; infra-free, provider+store faked)
+- `go test -race ./internal/ingestion/...`: clean
+- `go vet ./...`: clean
+- `make archcheck` (cmd/archcheck): OK — no cross-context import violations
+- Integration-tagged tests compile and skip without `CODEATLAS_DB_DSN`.
