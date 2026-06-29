@@ -78,4 +78,52 @@ Wire the observability collector into existing emit points from CARD-004, CARD-0
 
 ## Worktree notes
 
-—
+Implemented CTX-006 Platform Observability as a shared in-process library (ADR-0009),
+zero new third-party dependencies (deliberately self-contained to keep the build green
+offline — Prometheus text exposition format is emitted directly rather than via
+client_golang).
+
+Packages built:
+- `internal/observability/metrics` (COMP-031): dependency-free, concurrency-safe metrics
+  registry — Counter/Gauge/Histogram with labels, Prometheus text-exposition (v0.0.4)
+  rendering, and an `http.Handler` for `/metrics`. Emit calls never block beyond a short
+  mutex and never panic (label-arity mismatch and negative counter deltas are dropped).
+  `platform.go` adds the foundation metric families (`panics_recovered_total`,
+  `relay_events_delivered_total`, `relay_events_failed_total`, `http_requests_total`,
+  `http_request_duration_seconds`); its EventDelivered/EventFailed satisfy the new
+  `events.Metrics` interface.
+- `internal/observability/collector` (COMP-030): the shared Collector contexts import at
+  every pipeline emit point. Typed methods (IngestionJobStarted, File{Indexed,Skipped,
+  Failed}, IngestionJobCompleted, IngestionJobPartiallyFailed, QuestionSubmitted,
+  RetrievalQuery, Reranking, ContextAssembly, LLMCall, AnswerGenerated) each write a
+  structured slog entry AND record metrics. All pipeline metrics carry `project_id` and
+  `context` labels (ADR-0009). Metric names per the card: ingestion_files_indexed_total,
+  ingestion_files_failed_total, ingestion_duration_seconds, retrieval_latency_seconds,
+  reranking_latency_seconds, llm_latency_seconds, llm_token_count, llm_cost_usd,
+  answer_latency_seconds, etc.
+- `internal/observability/conformance` (COMP-032): stdlib `go/parser` import-guard. No
+  context under internal/<ctx> may import another context's internal packages; the only
+  permitted cross-context targets are `internal/platform` (shared kernel) and
+  `internal/observability` (the ADR-0009 carve-out, encoded in `SharedContexts`).
+  Runnable via `cmd/archcheck` and `make archcheck`.
+
+Emit-point integration with the CARD-001 foundation:
+- `app/server/server.go`: process-wide registry exposed at `/metrics`; recover middleware
+  now increments `panics_recovered_total`; new request-metrics middleware records counts
+  and latency.
+- `internal/platform/events/relay.go`: added an optional `Metrics` interface +
+  `UseMetrics`; PollOnce records delivered/failed per event. The platform package carries
+  no dependency on observability (interface defined locally).
+- `app/worker/worker.go`: attaches the platform metrics sink to the relay.
+
+NOTE: CARD-004/005/006/007 (ingestion/retrieval emit sites) are not yet in this branch's
+base — only the CARD-001 foundation is present. The Collector API and all emit methods
+those cards require are implemented and unit-tested here; their call sites will import
+`internal/observability/collector` when those cards land. No production cross-context
+emit sites existed to wire beyond the foundation.
+
+Tests (all green, `-race` clean, no infra): AC-071 IngestionMetricsEmittedOnCompletion,
+AC-072 AnswerMetricsEmittedOnGeneration, AC-073 FailedFilesIncrementFailedCount, AC-085
+AllPipelineStagesEmitLogs, AC-083 NoCrossContextDirectImports (+ synthetic-violation,
+shared-library-allowed, test-file-ignored cases), plus metrics registry/handler/race
+tests. `go build ./...`, `go vet ./...`, `go test ./...` all pass.

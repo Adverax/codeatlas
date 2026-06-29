@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/config"
 	"github.com/adverax/codeatlas/internal/platform/events"
 	"github.com/adverax/codeatlas/internal/platform/postgres"
@@ -36,6 +37,9 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		cfg.Relay.BatchSize,
 		logger,
 	)
+	// Instrument relay delivery outcomes (NFR-009). The metrics registry lives in
+	// the worker process; exposing it over HTTP is the server's responsibility.
+	relay.UseMetrics(metrics.NewPlatform(metrics.NewRegistry()))
 	registerSubscribers(relay, logger)
 
 	logger.Info("worker started")

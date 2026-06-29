@@ -82,3 +82,8 @@ _wait-healthy:
 	done; \
 	echo "Infra did not become healthy in time" >&2; docker compose ps; exit 1
 # <<< forge:harness (managed) <<<
+
+# --- CARD-016: Platform Observability (CTX-006) ---
+.PHONY: archcheck
+archcheck: ## Architecture conformance import-guard (COMP-032, NFR-007)
+	go run ./cmd/archcheck

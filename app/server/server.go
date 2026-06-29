@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"sync/atomic"
+	"time"
 
+	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/platform/config"
 	"github.com/adverax/codeatlas/internal/platform/postgres"
@@ -37,7 +39,14 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	var ready atomic.Bool
 	ready.Store(true)
 
+	// Observability exposer (COMP-031, ADR-0009): a process-wide metrics registry
+	// scraped at /metrics. Foundation emit points (HTTP requests, panic recovery)
+	// are instrumented via platMetrics.
+	reg := metrics.NewRegistry()
+	platMetrics := metrics.NewPlatform(reg)
+
 	mux := http.NewServeMux()
+	mux.Handle("/metrics", reg.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeStatus(w, http.StatusOK, "ok")
 	})
@@ -78,7 +87,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,
-		Handler:           recoverMiddleware(logger, mux),
+		Handler:           recoverMiddleware(logger, platMetrics, metricsMiddleware(platMetrics, mux)),
 		ReadTimeout:       cfg.HTTP.ReadTimeout,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		WriteTimeout:      cfg.HTTP.WriteTimeout,
@@ -119,12 +128,14 @@ func writeStatus(w http.ResponseWriter, code int, status string) {
 	_, _ = w.Write([]byte(`{"status":"` + status + `"}`))
 }
 
-// recoverMiddleware catches panics in any handler, logs them, and returns 500 so
-// a single bad request never crashes the process (forge:engineering-standards §3).
-func recoverMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
+// recoverMiddleware catches panics in any handler, logs them, increments the
+// panics_recovered_total metric (NFR-009), and returns 500 so a single bad
+// request never crashes the process (forge:engineering-standards §3).
+func recoverMiddleware(logger *slog.Logger, m *metrics.Platform, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				m.PanicRecovered(r.URL.Path)
 				logger.Error("panic recovered",
 					slog.Any("panic", rec),
 					slog.String("method", r.Method),
@@ -134,4 +145,38 @@ func recoverMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// metricsMiddleware records request counts and latency for every HTTP request
+// that returns normally (NFR-009). Panicking requests unwind to
+// recoverMiddleware and are accounted for by panics_recovered_total instead.
+func metricsMiddleware(m *metrics.Platform, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		m.ObserveHTTP(r.Method, r.URL.Path, sw.status, time.Since(start).Seconds())
+	})
+}
+
+// statusRecorder captures the response status code for request metrics.
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if !s.wroteHeader {
+		s.wroteHeader = true
+	}
+	return s.ResponseWriter.Write(b)
 }

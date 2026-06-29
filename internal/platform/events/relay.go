@@ -24,6 +24,19 @@ const wildcard = "*"
 // A full dead-letter mechanism is deferred to a later card.
 const failureThreshold = 5
 
+// Metrics is the optional telemetry sink the relay reports delivery outcomes to.
+// It is satisfied by the CTX-006 observability library (an adapter over
+// internal/observability/metrics) and is kept as a local interface so the
+// platform foundation carries no dependency on the observability package.
+// Implementations must be safe for concurrent use and must never block or panic
+// (NFR-009): a failing telemetry sink must not affect event delivery.
+type Metrics interface {
+	// EventDelivered is called once per successfully dispatched event.
+	EventDelivered(eventType string)
+	// EventFailed is called once per failed delivery attempt.
+	EventFailed(eventType string)
+}
+
 // Store is the persistence surface the relay polls. The pgx-backed
 // implementation lives in store_pg.go; tests supply an in-memory fake.
 type Store interface {
@@ -45,9 +58,27 @@ type Relay struct {
 	pollInterval time.Duration
 	batchSize    int
 	logger       *slog.Logger
+	metrics      Metrics
 
 	mu   sync.RWMutex
 	subs map[string][]Handler
+}
+
+// UseMetrics attaches a telemetry sink that records per-event delivery outcomes
+// (NFR-009). It is optional; a relay with no metrics sink behaves identically
+// minus the counters. Call before Run.
+func (r *Relay) UseMetrics(m Metrics) { r.metrics = m }
+
+func (r *Relay) recordDelivered(eventType string) {
+	if r.metrics != nil {
+		r.metrics.EventDelivered(eventType)
+	}
+}
+
+func (r *Relay) recordFailed(eventType string) {
+	if r.metrics != nil {
+		r.metrics.EventFailed(eventType)
+	}
 }
 
 // NewRelay constructs a relay. pollInterval and batchSize must be > 0 (validated
@@ -138,6 +169,7 @@ func (r *Relay) PollOnce(ctx context.Context) (int, error) {
 		}
 		if err := r.dispatch(ctx, e); err != nil {
 			failedAggregates[key] = struct{}{}
+			r.recordFailed(e.EventType)
 			r.logger.Warn("event delivery failed; will retry",
 				slog.String("event_id", e.EventID),
 				slog.String("event_type", e.EventType),
@@ -152,6 +184,7 @@ func (r *Relay) PollOnce(ctx context.Context) (int, error) {
 			}
 			continue
 		}
+		r.recordDelivered(e.EventType)
 		delivered = append(delivered, e.ID)
 	}
 
