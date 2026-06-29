@@ -1,0 +1,421 @@
+package job
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/adverax/codeatlas/internal/ingestion/clone"
+	"github.com/adverax/codeatlas/internal/ingestion/detect"
+	ingevents "github.com/adverax/codeatlas/internal/ingestion/events"
+	"github.com/adverax/codeatlas/internal/ingestion/secret"
+	"github.com/adverax/codeatlas/internal/observability/collector"
+	platformevents "github.com/adverax/codeatlas/internal/platform/events"
+)
+
+// Orchestrator runs a single IngestionJob end to end (COMP-007): clone → detect →
+// per-file ProcessFile (secret gate → chunk/embed) → complete. It owns the
+// pipeline; all I/O is via the ports in ports.go. Per-file failures are isolated
+// (FR-016): one file erroring — or panicking — never aborts the job.
+type Orchestrator struct {
+	store       Store
+	cloner      Cloner
+	credentials CredentialResolver
+	exclusions  ExclusionResolver
+	connections ConnectionResolver
+	indexer     Indexer
+	scanner     *secret.Scanner
+	snapshots   SnapshotStore
+	observer    Observer
+	now         func() time.Time
+}
+
+// Deps bundles the orchestrator's collaborators.
+type Deps struct {
+	Store       Store
+	Cloner      Cloner
+	Credentials CredentialResolver
+	Exclusions  ExclusionResolver
+	Connections ConnectionResolver
+	Indexer     Indexer
+	Scanner     *secret.Scanner
+	Snapshots   SnapshotStore
+	Observer    Observer
+	// Now is injectable for deterministic tests; defaults to time.Now().UTC().
+	Now func() time.Time
+}
+
+// NewOrchestrator builds an orchestrator. A nil Scanner defaults to secret.New();
+// a nil Now defaults to time.Now().UTC().
+func NewOrchestrator(d Deps) *Orchestrator {
+	if d.Scanner == nil {
+		d.Scanner = secret.New()
+	}
+	if d.Now == nil {
+		d.Now = func() time.Time { return time.Now().UTC() }
+	}
+	return &Orchestrator{
+		store:       d.Store,
+		cloner:      d.Cloner,
+		credentials: d.Credentials,
+		exclusions:  d.Exclusions,
+		connections: d.Connections,
+		indexer:     d.Indexer,
+		scanner:     d.Scanner,
+		snapshots:   d.Snapshots,
+		observer:    d.Observer,
+		now:         d.Now,
+	}
+}
+
+// Run executes the pipeline for jobID. A returned error is retryable (the worker
+// nacks the job back to the queue); nil means the job reached a terminal state
+// and the worker acks it. Per-file errors are NOT returned — they are recorded
+// and the job continues (FR-016).
+func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
+	j, err := o.store.LoadJob(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if j.Status().IsTerminal() {
+		return nil // redelivered after completion: idempotent ack
+	}
+
+	// 1. Resolve repository coordinates + clone (clone failure is a hard fail).
+	ws, conn, err := o.cloneWorkspace(ctx, j)
+	if err != nil {
+		return o.hardFail(ctx, j, err)
+	}
+	defer func() { _ = ws.Cleanup() }()
+
+	// 2. Start the job at the resolved commit and emit JobStarted (EVT-006).
+	builder := ingevents.NewBuilder(j.ID(), j.TriggerEventID())
+	if err := j.Start(ws.CommitHash, o.now()); err != nil {
+		return fmt.Errorf("orchestrator: start job: %w", err)
+	}
+	started, err := builder.JobStarted(ingevents.JobStartedPayload{
+		JobID:         j.ID(),
+		ProjectID:     j.ProjectID(),
+		CommitHash:    ws.CommitHash,
+		Branch:        conn.Branch,
+		TriggerReason: string(j.TriggerReason()),
+		StartedAt:     j.StartedAt(),
+	})
+	if err != nil {
+		return err
+	}
+	if err := o.store.StartJob(ctx, j, started); err != nil {
+		return fmt.Errorf("orchestrator: persist start: %w", err)
+	}
+	o.observer.IngestionJobStarted(ctx, j.ProjectID(), j.ID())
+
+	// 3. Detect structure + apply exclusions.
+	rules, err := o.exclusions.Rules(ctx, j.ProjectID())
+	if err != nil {
+		return o.hardFail(ctx, j, fmt.Errorf("resolve exclusions: %w", err))
+	}
+	res, err := detect.New(rules).Walk(ws.Dir)
+	if err != nil {
+		return o.hardFail(ctx, j, fmt.Errorf("walk workspace: %w", err))
+	}
+
+	// 4. Emit FileSkipped for each excluded/binary/empty/generated file.
+	for _, s := range res.Skipped {
+		if err := o.recordSkip(ctx, j, builder, s.Path, s.Reason); err != nil {
+			return err
+		}
+	}
+
+	// 5. ProcessFile per candidate in an isolated error boundary (FR-016).
+	for _, c := range res.Candidates {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := o.processFile(ctx, j, builder, c); err != nil {
+			// Only infrastructure/persistence errors propagate (retryable); a
+			// file's own parse/embed/secret outcome is recorded, never returned.
+			return err
+		}
+	}
+
+	// 6. Create the snapshot and complete (INV-005).
+	return o.complete(ctx, j, builder)
+}
+
+func (o *Orchestrator) cloneWorkspace(ctx context.Context, j *IngestionJob) (clone.Workspace, Connection, error) {
+	conn := Connection{RepositoryURL: j.RepositoryURL(), Branch: j.Branch(), TokenRef: j.TokenRef()}
+	if conn.RepositoryURL == "" && o.connections != nil {
+		resolved, err := o.connections.Resolve(ctx, j.ProjectID())
+		if err != nil {
+			return clone.Workspace{}, conn, fmt.Errorf("resolve connection: %w", err)
+		}
+		conn = resolved
+	}
+	token, err := o.credentials.Resolve(ctx, conn.TokenRef)
+	if err != nil {
+		return clone.Workspace{}, conn, fmt.Errorf("resolve credential: %w", err)
+	}
+	ws, err := o.cloner.Clone(ctx, clone.Spec{
+		RepositoryURL: conn.RepositoryURL,
+		Branch:        conn.Branch,
+		Token:         token,
+	})
+	if err != nil {
+		return clone.Workspace{}, conn, fmt.Errorf("clone: %w", err)
+	}
+	return ws, conn, nil
+}
+
+// processFile runs the secret gate then the chunk/embed stage for one candidate,
+// recovering panics so a single bad file cannot crash the worker (FR-016). The
+// secret scan runs PRE-chunk: a hit excludes the whole file before any Indexer
+// call, so no secret value can reach a chunk or an external embedding call
+// (INV-008, NFR-005, POL-003).
+func (o *Orchestrator) processFile(ctx context.Context, j *IngestionJob, b *ingevents.Builder, c detect.Candidate) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			// A panic in one file is isolated and recorded as a failure.
+			err = o.recordFailure(ctx, j, b, c.Path, "panic", fmt.Sprintf("panic: %v", r))
+		}
+	}()
+
+	// Always-skip-by-path check first (covers unreadable .env/cert files).
+	if finding, hit := o.scanner.ScanPath(c.Path); hit {
+		return o.recordSecret(ctx, j, b, c.Path, finding)
+	}
+
+	content, readErr := os.ReadFile(c.AbsPath)
+	if readErr != nil {
+		return o.recordFailure(ctx, j, b, c.Path, "read", readErr.Error())
+	}
+
+	// Secret pre-chunk gate.
+	if finding, hit := o.scanner.Scan(c.Path, content); hit {
+		return o.recordSecret(ctx, j, b, c.Path, finding)
+	}
+
+	// Chunk + embed (CARD-005). Reached ONLY for secret-free files.
+	result, idxErr := o.indexer.Index(ctx, IndexRequest{
+		ProjectID: j.ProjectID(),
+		JobID:     j.ID(),
+		Path:      c.Path,
+		Language:  c.Language,
+		Content:   content,
+	})
+	if idxErr != nil {
+		return o.recordFailure(ctx, j, b, c.Path, parserOf(idxErr), idxErr.Error())
+	}
+
+	return o.recordIndexed(ctx, j, b, c, result)
+}
+
+func (o *Orchestrator) recordIndexed(ctx context.Context, j *IngestionJob, b *ingevents.Builder, c detect.Candidate, r IndexResult) error {
+	outcome := FileOutcome{
+		Path:        c.Path,
+		Language:    c.Language,
+		ChunkCount:  r.ChunkCount,
+		ContentHash: r.ContentHash,
+		RecordedAt:  o.now(),
+	}
+	if err := j.RecordIndexed(outcome); err != nil {
+		return err
+	}
+	if err := j.AddEmbeddingCounts(r.EmbeddingsCreated, r.EmbeddingsReused); err != nil {
+		return err
+	}
+	evt, err := b.FileIndexed(ingevents.FileIndexedPayload{
+		JobID:           j.ID(),
+		FilePath:        c.Path,
+		Language:        c.Language,
+		ChunkCount:      r.ChunkCount,
+		EmbeddingReused: r.EmbeddingsReused > 0,
+		ContentHash:     r.ContentHash,
+		IndexedAt:       outcome.RecordedAt,
+	})
+	if err != nil {
+		return err
+	}
+	if err := o.store.SaveOutcome(ctx, j.ID(), outcome, []platformevents.Event{evt}); err != nil {
+		return err
+	}
+	o.observer.FileIndexed(ctx, j.ProjectID(), c.Path)
+	return nil
+}
+
+func (o *Orchestrator) recordSkip(ctx context.Context, j *IngestionJob, b *ingevents.Builder, path, reason string) error {
+	outcome := FileOutcome{Path: path, SkipReason: reason, RecordedAt: o.now()}
+	if err := j.RecordSkipped(outcome); err != nil {
+		return err
+	}
+	evt, err := b.FileSkipped(ingevents.FileSkippedPayload{
+		JobID:      j.ID(),
+		FilePath:   path,
+		SkipReason: reason,
+		SkippedAt:  outcome.RecordedAt,
+	})
+	if err != nil {
+		return err
+	}
+	if err := o.store.SaveOutcome(ctx, j.ID(), outcome, []platformevents.Event{evt}); err != nil {
+		return err
+	}
+	o.observer.FileSkipped(ctx, j.ProjectID(), path, reason)
+	return nil
+}
+
+// recordSecret emits SecretDetected (EVT-010, no value) + FileSkipped
+// (reason=secret_detected, EVT-008) in one transaction and skips the file
+// (POL-003). The Indexer is never called for this file.
+func (o *Orchestrator) recordSecret(ctx context.Context, j *IngestionJob, b *ingevents.Builder, path string, f secret.Finding) error {
+	now := o.now()
+	outcome := FileOutcome{
+		Path:       path,
+		SkipReason: "secret_detected",
+		SecretType: string(f.Type),
+		RecordedAt: now,
+	}
+	if err := j.RecordSkipped(outcome); err != nil {
+		return err
+	}
+	detected, err := b.SecretDetected(ingevents.SecretDetectedPayload{
+		JobID:      j.ID(),
+		FilePath:   path,
+		SecretType: string(f.Type),
+		DetectedAt: now,
+	})
+	if err != nil {
+		return err
+	}
+	skipped, err := b.FileSkipped(ingevents.FileSkippedPayload{
+		JobID:      j.ID(),
+		FilePath:   path,
+		SkipReason: "secret_detected",
+		SkippedAt:  now,
+	})
+	if err != nil {
+		return err
+	}
+	if err := o.store.SaveOutcome(ctx, j.ID(), outcome, []platformevents.Event{detected, skipped}); err != nil {
+		return err
+	}
+	o.observer.FileSkipped(ctx, j.ProjectID(), path, "secret_detected")
+	return nil
+}
+
+func (o *Orchestrator) recordFailure(ctx context.Context, j *IngestionJob, b *ingevents.Builder, path, parser, msg string) error {
+	now := o.now()
+	outcome := FileOutcome{
+		Path:         path,
+		Parser:       parser,
+		ErrorMessage: msg,
+		RecordedAt:   now,
+	}
+	if err := j.RecordFailed(outcome); err != nil {
+		return err
+	}
+	evt, err := b.FileFailed(ingevents.FileFailedPayload{
+		JobID:        j.ID(),
+		FilePath:     path,
+		Parser:       parser,
+		ErrorMessage: msg,
+		FailedAt:     now,
+	})
+	if err != nil {
+		return err
+	}
+	if err := o.store.SaveOutcome(ctx, j.ID(), outcome, []platformevents.Event{evt}); err != nil {
+		return err
+	}
+	o.observer.FileFailed(ctx, j.ProjectID(), path, msg)
+	return nil
+}
+
+func (o *Orchestrator) complete(ctx context.Context, j *IngestionJob, b *ingevents.Builder) error {
+	snapshotID, err := o.snapshots.CreateSnapshot(ctx, j.ProjectID(), j.ID(), j.CommitHash())
+	if err != nil {
+		return o.hardFail(ctx, j, fmt.Errorf("create snapshot: %w", err))
+	}
+	status, err := j.Complete(snapshotID, o.now())
+	if err != nil {
+		return fmt.Errorf("orchestrator: complete: %w", err)
+	}
+	counts := j.Counts()
+
+	var completion platformevents.Event
+	if status == StatusPartiallyFailed {
+		completion, err = b.JobPartiallyFailed(ingevents.JobPartiallyFailedPayload{
+			JobID:             j.ID(),
+			ProjectID:         j.ProjectID(),
+			SnapshotID:        snapshotID,
+			FilesIndexed:      counts.FilesIndexed,
+			FilesSkipped:      counts.FilesSkipped,
+			FilesFailed:       counts.FilesFailed,
+			FailedFileRecords: failedRecords(j),
+			CompletedAt:       j.CompletedAt(),
+		})
+	} else {
+		completion, err = b.JobCompleted(ingevents.JobCompletedPayload{
+			JobID:             j.ID(),
+			ProjectID:         j.ProjectID(),
+			SnapshotID:        snapshotID,
+			FilesIndexed:      counts.FilesIndexed,
+			FilesSkipped:      counts.FilesSkipped,
+			FilesFailed:       counts.FilesFailed,
+			ChunksCreated:     counts.ChunksCreated,
+			EmbeddingsCreated: counts.EmbeddingsCreated,
+			EmbeddingsReused:  counts.EmbeddingsReused,
+			CompletedAt:       j.CompletedAt(),
+		})
+	}
+	if err != nil {
+		return err
+	}
+	if err := o.store.CompleteJob(ctx, j, completion); err != nil {
+		return fmt.Errorf("orchestrator: persist completion: %w", err)
+	}
+
+	result := collector.IngestionResult{
+		JobID:             j.ID(),
+		FilesIndexed:      counts.FilesIndexed,
+		FilesSkipped:      counts.FilesSkipped,
+		FilesFailed:       counts.FilesFailed,
+		ChunksCreated:     counts.ChunksCreated,
+		EmbeddingsCreated: counts.EmbeddingsCreated,
+		EmbeddingsReused:  counts.EmbeddingsReused,
+		Duration:          j.CompletedAt().Sub(j.StartedAt()),
+	}
+	if status == StatusPartiallyFailed {
+		o.observer.IngestionJobPartiallyFailed(ctx, j.ProjectID(), result)
+	} else {
+		o.observer.IngestionJobCompleted(ctx, j.ProjectID(), result)
+	}
+	return nil
+}
+
+// hardFail terminates a job that could not run at all (e.g. clone failed). The
+// failure is durable so the queue does not retry forever; AC-045 (all files
+// fail) is handled by the per-file path + Complete → partially_failed instead.
+func (o *Orchestrator) hardFail(ctx context.Context, j *IngestionJob, cause error) error {
+	if ferr := j.Fail(o.now()); ferr != nil {
+		return fmt.Errorf("orchestrator: fail job: %w (cause: %v)", ferr, cause)
+	}
+	if perr := o.store.FailJob(ctx, j); perr != nil {
+		return fmt.Errorf("orchestrator: persist failure: %w (cause: %v)", perr, cause)
+	}
+	o.observer.FileFailed(ctx, j.ProjectID(), "", cause.Error())
+	return nil
+}
+
+func failedRecords(j *IngestionJob) []ingevents.FailedFileRecord {
+	var out []ingevents.FailedFileRecord
+	for _, o := range j.FailedOutcomes() {
+		out = append(out, ingevents.FailedFileRecord{
+			FilePath:     o.Path,
+			Parser:       o.Parser,
+			ErrorMessage: o.ErrorMessage,
+			FailedAt:     o.RecordedAt,
+		})
+	}
+	return out
+}

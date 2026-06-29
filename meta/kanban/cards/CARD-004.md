@@ -126,4 +126,64 @@ The Ingestion Event Publisher (`internal/ingestion/events/**.go`, COMP-016) publ
 
 ## Worktree notes
 
-—
+### Summary
+
+Implemented the CTX-002 Ingestion orchestration layer on the Wave 1–3 base:
+
+- **IngestionJob aggregate (AGG-002)** — `internal/ingestion/job/job.go`, pure
+  domain. Enforces INV-003 (terminal frozen), INV-004 (failed records carry
+  file_path/parser/error/timestamp, validated at record time), INV-005 (completed
+  ⇒ non-null snapshot_id). A property test per invariant in `property_test.go`.
+- **Orchestrator (COMP-007)** — `orchestrator.go`: clone → detect → per-file
+  ProcessFile (secret gate → chunk/embed) → snapshot → complete. Per-file failure
+  isolation incl. panic recovery (FR-016); all-failed → IngestionJobPartiallyFailed.
+- **Event Consumer (POL-001/POL-002)** — `consumer.go`: subscribes to
+  `project.repository_connected` / `project.reindex_triggered` on the outbox relay.
+  Idempotent via a deterministic job id (UUIDv5 of trigger event id) + a
+  `trigger_event_id UNIQUE` insert (at-least-once safe).
+- **Job Queue Adapter (COMP-008, ADR-0015)** — `queue/queue.go`: Redis
+  competing-consumer (BRPOPLPUSH + SET NX claim, visibility timeout, crash
+  recovery, idempotent enqueue).
+- **Worker** — `worker.go`: claims one job at a time, heartbeats, acks/nacks;
+  graceful shutdown. Wired into `app/worker`.
+- **Repository Cloner / Git ACL (COMP-009)** — `clone/clone.go`: read-only HTTPS
+  clone, token redacted from logs, retry w/ backoff+jitter, ctx deadlines.
+- **Structure Detector & Exclusion Filter (COMP-010)** — `detect/detect.go`:
+  exclusion rules (glob + `!` re-include), binary/empty/generated skips, language
+  detection.
+- **Secret Scanner (COMP-011, ADR-0014)** — `secret/secret.go`: gitleaks-style
+  curated ruleset + Shannon entropy + always-skip `.env`/cert extensions; the
+  `Finding` structurally cannot carry a secret value (INV-008 / NFR-005).
+- **Event Publisher (COMP-016)** — `events/events.go` + `jobpg/pgstore.go`:
+  events written in the SAME tx as the state change (outbox, ADR-0011).
+- **Migration 0004** — `ingestion_jobs` / `ingestion_file_outcomes` /
+  `ingestion_snapshots` with CHECK constraints backing INV-003/004/005 (up+down).
+- **Tests** — unit + property + secret zero-leak (each type detected, file
+  excluded, no value in any event or Indexer call) + idempotent-consumption +
+  per-file-failure-isolation + concurrent-no-cross-contamination; integration-
+  tagged tests for the Redis queue and the pg store (skip without infra).
+
+Results: `go build ./...` (+ `-tags=integration`), `go test ./...`, `go vet ./...`,
+`golangci-lint run`, and `make archcheck` all green.
+
+### Token-flow design
+
+The repository PAT is stored encrypted in CTX-001's `repository_connections` table
+and must never travel in an event (`RepositoryConnected` carries only `token_ref`).
+To clone without importing CTX-001 (NFR-007), I added a platform-level seam,
+`internal/platform/credentials` (a `Resolver` port + a pgx/AES-256-GCM adapter):
+ingestion resolves `token_ref` ("repository_connections/<project_id>") → decrypted
+token at clone time using the shared `CODEATLAS_PROJECTS_ENCRYPTION_KEY`, reading
+the shared encrypted store directly. Trade-off: the credential's at-rest format
+(nonce‖ciphertext) is now known to two packages (CTX-001's cipher and this
+platform decrypter) — an acceptable shared-kernel duplication that keeps the
+context boundary clean and keeps the secret out of every event and log.
+
+### Per-aggregate event ordering
+
+This is the first producer of a same-aggregate ordered event series (one
+IngestionJob emits JobStarted → File* → Completed). Ordering is guaranteed by
+**single-worker-per-job**: a job is claimed atomically (BRPOPLPUSH + SET NX) by
+exactly one worker, which owns it for its whole lifetime and is the sole writer of
+its events; the outbox's monotonic id then preserves that order on delivery. This
+resolves CARD-001's deferred per-aggregate-ordering precondition for this context.

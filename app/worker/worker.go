@@ -1,22 +1,34 @@
 // Package worker is the background job entrypoint (`codeatlas worker`). It runs
 // the transactional outbox relay (ADR-0011) that delivers cross-context domain
-// events to in-process subscribers. Ingestion job processing is added by later
-// cards; this card establishes the relay lifecycle and graceful shutdown.
+// events to in-process subscribers, the CTX-002 ingestion event consumer
+// (POL-001/POL-002), and a pool of competing-consumer ingestion workers
+// (ADR-0015) that claim IngestionJobs from Redis and run the pipeline.
 package worker
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"sync"
 	"time"
 
+	"github.com/adverax/codeatlas/internal/ingestion/clone"
+	"github.com/adverax/codeatlas/internal/ingestion/job"
+	"github.com/adverax/codeatlas/internal/ingestion/jobpg"
+	"github.com/adverax/codeatlas/internal/ingestion/queue"
+	"github.com/adverax/codeatlas/internal/observability/collector"
 	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/config"
+	"github.com/adverax/codeatlas/internal/platform/credentials"
 	"github.com/adverax/codeatlas/internal/platform/events"
 	"github.com/adverax/codeatlas/internal/platform/postgres"
 	"github.com/adverax/codeatlas/internal/platform/redisclient"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Run starts the worker and blocks until ctx is cancelled. It owns its
@@ -42,10 +54,6 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// reg is stored on the server's handler; keep the reference alive via the
-	// returned platMetrics and relay wiring below.
-	_ = reg
-
 	relay := events.NewRelay(
 		events.NewPgStore(pool),
 		cfg.Relay.PollInterval,
@@ -55,6 +63,16 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	// Instrument relay delivery outcomes (NFR-009). platMetrics is registered
 	// on reg, which is exposed at /metrics via metricsSrv.
 	relay.UseMetrics(platMetrics)
+
+	// Wire the CTX-002 ingestion pipeline: queue, store, orchestrator, the event
+	// consumer (POL-001/POL-002) registered on the relay, and the worker pool.
+	col := collector.New(logger, reg)
+	ingQueue := queue.New(rdb, queue.Options{})
+	store := jobpg.New(pool)
+	orch := buildOrchestrator(ctx, cfg, pool, store, col, logger)
+
+	consumer := job.NewConsumer(store, ingQueue, store, nil, logger)
+	consumer.Register(relay)
 	registerSubscribers(relay, logger)
 
 	// Start the metrics server. Since we already hold the listener the only
@@ -67,8 +85,27 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		}
 	}()
 
-	logger.Info("worker started")
+	// Launch the competing-consumer worker pool (ADR-0015). Each replica claims
+	// jobs independently; one worker owns a job for its lifetime so its event
+	// series is single-writer ordered.
+	var wg sync.WaitGroup
+	host, _ := os.Hostname()
+	for i := 0; i < cfg.WorkerPoolSize; i++ {
+		w := job.NewWorker(fmt.Sprintf("%s-%d-%d", host, os.Getpid(), i), ingQueue, orch, 0, logger)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := w.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("ingestion worker exited", slog.Any("error", err))
+			}
+		}()
+	}
+
+	logger.Info("worker started", slog.Int("ingestion_workers", cfg.WorkerPoolSize))
 	relayErr := relay.Run(ctx)
+
+	// Drain the worker pool (ctx is already cancelled when relay.Run returns).
+	wg.Wait()
 
 	// Gracefully stop the metrics server alongside the relay.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -80,6 +117,46 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return nil
 	}
 	return relayErr
+}
+
+// buildOrchestrator assembles the ingestion pipeline collaborators. The
+// credential resolver is the platform seam that maps token_ref → decrypted PAT
+// (internal/platform/credentials); when no encryption key is configured a
+// resolver that fails closed is used so a private clone errors clearly rather
+// than leaking or silently succeeding.
+func buildOrchestrator(_ context.Context, cfg config.Config, pool *pgxpool.Pool, store *jobpg.Store, col *collector.Collector, logger *slog.Logger) *job.Orchestrator {
+	var resolver job.CredentialResolver
+	if cfg.ProjectsEncryptionKey != "" {
+		if dec, err := credentials.NewAESGCMDecrypterFromHex(cfg.ProjectsEncryptionKey); err != nil {
+			logger.Error("invalid projects encryption key; private clones will fail", slog.Any("error", err))
+			resolver = failClosedResolver{}
+		} else {
+			resolver = credentials.NewPgResolver(pool, dec)
+		}
+	} else {
+		logger.Warn("CODEATLAS_PROJECTS_ENCRYPTION_KEY unset; private repository clones will fail")
+		resolver = failClosedResolver{}
+	}
+
+	cloner := clone.NewGitCloner(clone.Options{Timeout: 10 * time.Minute})
+	return job.NewOrchestrator(job.Deps{
+		Store:       store,
+		Cloner:      cloner,
+		Credentials: resolver,
+		Exclusions:  store,
+		Connections: store,
+		Indexer:     job.NopIndexer{},
+		Snapshots:   store,
+		Observer:    col,
+	})
+}
+
+// failClosedResolver is used when no encryption key is configured: every resolve
+// fails so a private clone surfaces a clear error instead of leaking or hanging.
+type failClosedResolver struct{}
+
+func (failClosedResolver) Resolve(context.Context, string) (string, error) {
+	return "", errors.New("worker: no credential resolver configured (CODEATLAS_PROJECTS_ENCRYPTION_KEY unset)")
 }
 
 // buildMetricsServer pre-binds addr and returns the registry, Platform, HTTP
