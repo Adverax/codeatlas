@@ -127,3 +127,15 @@ AC-072 AnswerMetricsEmittedOnGeneration, AC-073 FailedFilesIncrementFailedCount,
 AllPipelineStagesEmitLogs, AC-083 NoCrossContextDirectImports (+ synthetic-violation,
 shared-library-allowed, test-file-ignored cases), plus metrics registry/handler/race
 tests. `go build ./...`, `go vet ./...`, `go test ./...` all pass.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` + `go test -race` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — 3 important: relay metrics to orphaned registry; AnswerGenerated double-observes histograms; raw URL path as metric label. → fix.
+- **Review 2/3 — 7.0** — cycle-1 all resolved; 2 new important: worker /metrics bind error swallowed; app/server+app/worker untested. (findings 3→2, not stalled) → fix.
+- **Review 3/3 — 8.5** — all resolved. crit 0, imp 0. Fast-fail bind (net.Listen probe), 7 new server/worker tests, configurable CODEATLAS_WORKER_METRICS_ADDR, method bucketing, Gauge NaN guard.
+- **Severity gate:** 8.5 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-071/072/073/083/085 named tests all green.
+- **Deferred minors (follow-up):** count panic-500s in http_requests_total (RED completeness); validate WorkerMetricsAddr non-empty; relay-only metrics constructor to avoid empty HTTP family stubs on the worker.

@@ -76,9 +76,11 @@ func TestObservability_AnswerMetricsEmittedOnGeneration(t *testing.T) {
 	})
 
 	out := scrapeMetrics(t, reg)
+	// AnswerGenerated owns only llm_latency and answer_latency histograms.
+	// retrieval_latency and reranking_latency are owned by RetrievalQuery and
+	// Reranking respectively; they must NOT appear here (only AnswerGenerated
+	// was called in this test, so those counts should be absent / 0).
 	for _, want := range []string{
-		`retrieval_latency_seconds_count{project_id="proj-2",context="retrieval"} 1`,
-		`reranking_latency_seconds_count{project_id="proj-2",context="retrieval"} 1`,
 		`llm_latency_seconds_count{project_id="proj-2",context="retrieval"} 1`,
 		`answer_latency_seconds_count{project_id="proj-2",context="retrieval"} 1`,
 		`llm_token_count{project_id="proj-2",context="retrieval"} 1500`,
@@ -86,6 +88,17 @@ func TestObservability_AnswerMetricsEmittedOnGeneration(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("answer metrics missing %q\n--- got ---\n%s", want, out)
+		}
+	}
+	// retrieval_latency and reranking_latency must NOT be incremented by
+	// AnswerGenerated alone — if they appear it means the double-observe bug
+	// has regressed.
+	for _, absent := range []string{
+		`retrieval_latency_seconds_count{project_id="proj-2",context="retrieval"}`,
+		`reranking_latency_seconds_count{project_id="proj-2",context="retrieval"}`,
+	} {
+		if strings.Contains(out, absent) {
+			t.Errorf("AnswerGenerated must not observe retrieval/reranking latency; found %q\n--- got ---\n%s", absent, out)
 		}
 	}
 
@@ -125,7 +138,7 @@ func TestObservability_FailedFilesIncrementFailedCount(t *testing.T) {
 
 // TestObservability_AllPipelineStagesEmitLogs covers AC-085.
 func TestObservability_AllPipelineStagesEmitLogs(t *testing.T) {
-	c, _, buf := newTestCollector(t)
+	c, reg, buf := newTestCollector(t)
 	ctx := context.Background()
 	const pid = "proj-e2e"
 
@@ -169,6 +182,26 @@ func TestObservability_AllPipelineStagesEmitLogs(t *testing.T) {
 	}
 	if _, ok := rec["cost_usd"]; !ok {
 		t.Error("answer_generated log missing cost_usd")
+	}
+
+	// AC-085 regression guard: each histogram must be observed exactly once per
+	// emit-point owner, not double-counted via AnswerGenerated.
+	//
+	// Pipeline above: RetrievalQuery x1, Reranking x1, AnswerGenerated x1.
+	// retrieval_latency → owned by RetrievalQuery  → count must be 1
+	// reranking_latency → owned by Reranking       → count must be 1
+	// llm_latency       → owned by AnswerGenerated → count must be 1
+	// answer_latency    → owned by AnswerGenerated → count must be 1
+	out := scrapeMetrics(t, reg)
+	for _, want := range []string{
+		`retrieval_latency_seconds_count{project_id="` + pid + `",context="retrieval"} 1`,
+		`reranking_latency_seconds_count{project_id="` + pid + `",context="retrieval"} 1`,
+		`llm_latency_seconds_count{project_id="` + pid + `",context="retrieval"} 1`,
+		`answer_latency_seconds_count{project_id="` + pid + `",context="retrieval"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("AC-085 histogram count wrong (double-observe bug?); missing %q\n--- got ---\n%s", want, out)
+		}
 	}
 }
 

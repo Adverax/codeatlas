@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -144,10 +145,11 @@ func (r *Registry) NewCounter(name, help string, labelNames ...string) *Counter 
 // Inc adds 1 for the given label values. A label arity mismatch is dropped.
 func (c *Counter) Inc(labelValues ...string) { c.Add(1, labelValues...) }
 
-// Add increases the counter by delta (delta < 0 is ignored, counters never
-// decrease). A label arity mismatch is dropped.
+// Add increases the counter by delta (delta < 0 or non-finite is ignored,
+// counters never decrease and NaN/Inf would poison the sum). A label arity
+// mismatch is dropped.
 func (c *Counter) Add(delta float64, labelValues ...string) {
-	if delta < 0 {
+	if delta < 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
 		return
 	}
 	s := c.fam.sampleFor(labelValues)
@@ -167,8 +169,13 @@ func (r *Registry) NewGauge(name, help string, labelNames ...string) *Gauge {
 	return &Gauge{fam: r.register(name, help, typeGauge, labelNames, nil)}
 }
 
-// Set assigns v for the given label values. A label arity mismatch is dropped.
+// Set assigns v for the given label values. Non-finite values (NaN, ±Inf) are
+// dropped for symmetry with Counter and Histogram — they would corrupt the
+// rendered output. A label arity mismatch is also dropped.
 func (g *Gauge) Set(v float64, labelValues ...string) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
 	s := g.fam.sampleFor(labelValues)
 	if s == nil {
 		return
@@ -178,9 +185,13 @@ func (g *Gauge) Set(v float64, labelValues ...string) {
 	g.fam.mu.Unlock()
 }
 
-// Add adjusts the gauge by delta (may be negative). A label arity mismatch is
-// dropped.
+// Add adjusts the gauge by delta (may be negative). Non-finite values (NaN,
+// ±Inf) are dropped for symmetry with Counter and Histogram. A label arity
+// mismatch is also dropped.
 func (g *Gauge) Add(delta float64, labelValues ...string) {
+	if math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
 	s := g.fam.sampleFor(labelValues)
 	if s == nil {
 		return
@@ -205,8 +216,13 @@ func (r *Registry) NewHistogram(name, help string, buckets []float64, labelNames
 	return &Histogram{fam: r.register(name, help, typeHistogram, labelNames, b)}
 }
 
-// Observe records a single value. A label arity mismatch is dropped.
+// Observe records a single value. Non-finite values (NaN, ±Inf) are dropped
+// because they would permanently poison the histogram sum. A label arity
+// mismatch is also dropped.
 func (h *Histogram) Observe(v float64, labelValues ...string) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
 	s := h.fam.sampleFor(labelValues)
 	if s == nil {
 		return

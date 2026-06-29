@@ -8,6 +8,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
+	"time"
 
 	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/config"
@@ -31,24 +34,77 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	defer func() { _ = rdb.Close() }()
 
+	// Pre-bind the metrics port before starting the relay so that a port
+	// conflict is detected immediately and Run returns an error rather than
+	// silently running without a scrapable /metrics endpoint (NFR-009).
+	// The address is configurable via CODEATLAS_WORKER_METRICS_ADDR (default :9091).
+	reg, platMetrics, metricsSrv, metricsLn, err := buildMetricsServer(cfg.WorkerMetricsAddr)
+	if err != nil {
+		return err
+	}
+	// reg is stored on the server's handler; keep the reference alive via the
+	// returned platMetrics and relay wiring below.
+	_ = reg
+
 	relay := events.NewRelay(
 		events.NewPgStore(pool),
 		cfg.Relay.PollInterval,
 		cfg.Relay.BatchSize,
 		logger,
 	)
-	// Instrument relay delivery outcomes (NFR-009). The metrics registry lives in
-	// the worker process; exposing it over HTTP is the server's responsibility.
-	relay.UseMetrics(metrics.NewPlatform(metrics.NewRegistry()))
+	// Instrument relay delivery outcomes (NFR-009). platMetrics is registered
+	// on reg, which is exposed at /metrics via metricsSrv.
+	relay.UseMetrics(platMetrics)
 	registerSubscribers(relay, logger)
 
+	// Start the metrics server. Since we already hold the listener the only
+	// errors from Serve are operational (connection resets etc.) rather than
+	// startup failures, so we log them but do not abort the relay.
+	go func() {
+		logger.Info("worker metrics listening", slog.String("addr", metricsLn.Addr().String()))
+		if err := metricsSrv.Serve(metricsLn); !errors.Is(err, http.ErrServerClosed) && err != nil {
+			logger.Error("worker metrics server error", slog.Any("error", err))
+		}
+	}()
+
 	logger.Info("worker started")
-	err = relay.Run(ctx)
-	if errors.Is(err, context.Canceled) {
+	relayErr := relay.Run(ctx)
+
+	// Gracefully stop the metrics server alongside the relay.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = metricsSrv.Shutdown(shutdownCtx)
+
+	if errors.Is(relayErr, context.Canceled) {
 		logger.Info("worker stopped cleanly")
 		return nil
 	}
-	return err
+	return relayErr
+}
+
+// buildMetricsServer pre-binds addr and returns the registry, Platform, HTTP
+// server, and live listener. A bind error is returned immediately so callers
+// can fail fast rather than silently running without metrics (NFR-009).
+// The caller must call metricsSrv.Shutdown (or Close) to release the listener.
+func buildMetricsServer(addr string) (*metrics.Registry, *metrics.Platform, *http.Server, net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	reg := metrics.NewRegistry()
+	plat := metrics.NewPlatform(reg)
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", reg.Handler())
+	srv := &http.Server{
+		Handler:           mux,
+		ReadTimeout:       5 * time.Second,
+		ReadHeaderTimeout: 2 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return reg, plat, srv, ln, nil
 }
 
 // registerSubscribers wires context event handlers onto the relay. Later cards

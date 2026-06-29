@@ -128,18 +128,35 @@ func writeStatus(w http.ResponseWriter, code int, status string) {
 	_, _ = w.Write([]byte(`{"status":"` + status + `"}`))
 }
 
+// routePattern returns the matched ServeMux route pattern for a request
+// (available from Go 1.22 via r.Pattern). Falls back to "unmatched" when the
+// mux has not yet set the pattern (e.g. for 404 responses or when called
+// before mux dispatch). Using the pattern instead of r.URL.Path prevents
+// unbounded cardinality on the metric label (NFR-009).
+func routePattern(r *http.Request) string {
+	if p := r.Pattern; p != "" {
+		return p
+	}
+	return "unmatched"
+}
+
 // recoverMiddleware catches panics in any handler, logs them, increments the
 // panics_recovered_total metric (NFR-009), and returns 500 so a single bad
 // request never crashes the process (forge:engineering-standards §3).
+//
+// The panic label uses the matched route pattern (set by ServeMux before the
+// handler is called) rather than r.URL.Path to avoid unbounded cardinality.
 func recoverMiddleware(logger *slog.Logger, m *metrics.Platform, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				m.PanicRecovered(r.URL.Path)
+				pattern := routePattern(r)
+				m.PanicRecovered(pattern)
 				logger.Error("panic recovered",
 					slog.Any("panic", rec),
 					slog.String("method", r.Method),
-					slog.String("path", r.URL.Path))
+					slog.String("path", r.URL.Path),
+					slog.String("route", pattern))
 				writeStatus(w, http.StatusInternalServerError, "internal_error")
 			}
 		}()
@@ -150,12 +167,17 @@ func recoverMiddleware(logger *slog.Logger, m *metrics.Platform, next http.Handl
 // metricsMiddleware records request counts and latency for every HTTP request
 // that returns normally (NFR-009). Panicking requests unwind to
 // recoverMiddleware and are accounted for by panics_recovered_total instead.
+//
+// The path label uses the matched route pattern rather than r.URL.Path to
+// avoid unbounded metric cardinality (e.g. /users/123 → /users/{id}).
 func metricsMiddleware(m *metrics.Platform, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
-		m.ObserveHTTP(r.Method, r.URL.Path, sw.status, time.Since(start).Seconds())
+		// r.Pattern is set by ServeMux.ServeHTTP before dispatching to the
+		// handler, so it is available here after next.ServeHTTP returns.
+		m.ObserveHTTP(r.Method, routePattern(r), sw.status, time.Since(start).Seconds())
 	})
 }
 

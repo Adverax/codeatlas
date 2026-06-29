@@ -256,12 +256,15 @@ func (c *Collector) LLMCall(ctx context.Context, projectID string, p LLMParams) 
 		slog.Int("prompt_chars", p.PromptChars))
 }
 
-// AnswerGenerated records the full answer telemetry (AC-072 / AC-085): retrieval,
-// reranking, and LLM latencies, end-to-end answer latency, token count, cost, and
-// the model.
+// AnswerGenerated records the full answer telemetry (AC-072 / AC-085): LLM
+// latency, end-to-end answer latency, token count, cost, and the model.
+//
+// Retrieval and reranking latencies are intentionally NOT observed here;
+// RetrievalQuery and Reranking already own those histograms. Recording them a
+// second time inside AnswerGenerated would cause double-counting and inject a
+// spurious 0 s sample when those fields are unset (e.g. in answer-only tests).
+// The values are still written to the structured log for correlation.
 func (c *Collector) AnswerGenerated(ctx context.Context, projectID string, a AnswerResult) {
-	c.retrievalLatency.Observe(a.RetrievalLatency.Seconds(), projectID, ctxRetrieval)
-	c.rerankingLatency.Observe(a.RerankingLatency.Seconds(), projectID, ctxRetrieval)
 	c.llmLatency.Observe(a.LLMLatency.Seconds(), projectID, ctxRetrieval)
 	c.answerLatency.Observe(a.AnswerLatency.Seconds(), projectID, ctxRetrieval)
 	c.llmTokenCount.Add(float64(a.TokenCount), projectID, ctxRetrieval)

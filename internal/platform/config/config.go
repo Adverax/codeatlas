@@ -31,6 +31,10 @@ type Config struct {
 	Auth  AuthConfig  `yaml:"auth"`
 	// WorkerPoolSize bounds the number of concurrently processed background jobs.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
+	// WorkerMetricsAddr is the TCP address the worker process listens on for
+	// Prometheus scrapes. It is separate from the main HTTP server so each
+	// process can be scraped independently (NFR-009).
+	WorkerMetricsAddr string `yaml:"worker_metrics_addr"`
 }
 
 // HTTPConfig configures the health/readiness HTTP server. Feature endpoints are
@@ -128,7 +132,8 @@ func Default() Config {
 			TokenTTL:      time.Hour,
 			ClockSkew:     60 * time.Second,
 		},
-		WorkerPoolSize: 10,
+		WorkerPoolSize:    10,
+		WorkerMetricsAddr: ":9091",
 	}
 }
 
@@ -172,6 +177,7 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 	setString(&cfg.Redis.URL, getenv("CODEATLAS_REDIS_URL"))
 
 	setString(&cfg.HTTP.Addr, getenv("CODEATLAS_HTTP_ADDR"))
+	setString(&cfg.WorkerMetricsAddr, getenv("CODEATLAS_WORKER_METRICS_ADDR"))
 
 	setString(&cfg.Auth.SigningMethod, getenv("CODEATLAS_AUTH_SIGNING_METHOD"))
 	setString(&cfg.Auth.Secret, getenv("CODEATLAS_AUTH_SECRET"))

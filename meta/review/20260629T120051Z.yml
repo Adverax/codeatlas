@@ -1,0 +1,122 @@
+version: 1
+generated_at: "2026-06-29T12:00:51Z"
+target: "card/016-platform-observability (CARD-016 Platform Observability) cycle 2"
+overall_score: 7.0
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - "Makefile"
+    - "app/server/server.go"
+    - "app/worker/worker.go"
+    - "cmd/archcheck/main.go"
+    - "internal/observability/collector/"
+    - "internal/observability/conformance/"
+    - "internal/observability/metrics/"
+    - "internal/platform/events/relay.go"
+  not_reached:
+    - "meta/architecture/ADR-0009.md (not opened; reasoned from card text)"
+  confidence: high
+metrics:
+  diff: { files: 14, added: 1569, removed: 7 }
+  tests_cover_change: partial   # obs packages well covered; app/server + app/worker have no tests
+  hotspots: ["app/worker/worker.go", "app/server/server.go"]
+  cochange_missing: ["app/server/server_test.go", "app/worker/worker_test.go"]
+
+root_causes:
+  - id: RC-1
+    title: "Worker metrics HTTP server lifecycle: startup error not surfaced until shutdown"
+    finding_ids: [F-001]
+  - id: RC-2
+    title: "Cardinality fix (r.Pattern) and worker /metrics endpoint have no tests"
+    finding_ids: [F-002]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: app/worker/worker.go
+    line: 72
+    title: "Worker /metrics bind failure swallowed until shutdown"
+    description: |
+      The metrics server goroutine sends a startup error onto metricsErr, but the
+      main path blocks in relay.Run(ctx) and only reads metricsErr after the relay
+      exits. A bind failure on :9091 (port in use, second worker on host) leaves the
+      worker running for its whole lifetime with NO scrapable metrics, undetected —
+      reintroducing the exact cycle-1 "relay counters unscrapable" failure class.
+    suggestion: |
+      select on metricsErr alongside relay completion, or fail fast: probe the
+      listener (net.Listen) before starting relay and return the bind error.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-002
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: app/server/server.go
+    line: 118
+    title: "No tests for r.Pattern cardinality fix or worker metrics endpoint"
+    description: |
+      The cycle-1 unbounded-cardinality fix (routePattern/r.Pattern + metricsMiddleware
+      + recoverMiddleware) and the new worker :9091 endpoint are entirely untested
+      (app/server and app/worker have no test files). The fix that regressed in cycle 1
+      now has no regression guard.
+    suggestion: |
+      Add a server middleware test asserting http_requests_total uses the route
+      template ("/healthz") and "unmatched" for 404s; add a worker test that the
+      registry is exposed and relay counters appear on /metrics.
+    confidence: high
+    source: static
+    root_cause: RC-2
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/observability/metrics/platform.go
+    line: 34
+    title: "HTTP method label is an unbounded cardinality vector"
+    description: |
+      ObserveHTTP records r.Method verbatim. Go's server accepts arbitrary method
+      tokens, so a client sending random methods inflates http_requests_total /
+      http_request_duration_seconds series — a residual of the cardinality concern.
+    suggestion: "Map unknown methods to a fixed 'other' bucket."
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: app/worker/worker.go
+    line: 24
+    title: "Worker metrics port hardcoded :9091"
+    description: |
+      Unlike server cfg.HTTP.Addr, the worker scrape port is a const, not config/env
+      driven. Two workers per host collide; combined with F-001 the collision is silent.
+    suggestion: "Add CODEATLAS_WORKER_METRICS_ADDR to config with :9091 default."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/observability/metrics/metrics.go
+    line: 173
+    title: "Gauge.Set/Add lack the NaN/Inf guard added to Counter/Histogram"
+    description: |
+      Asymmetric with the cycle-1 fix. Low impact: no gauges are currently emitted and
+      NaN/Inf are valid Prometheus gauge values, but a poisoned gauge would render NaN.
+    suggestion: "Optionally drop non-finite on Gauge.Set/Add for consistency."
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open

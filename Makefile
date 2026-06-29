@@ -65,7 +65,7 @@ logs: ## Tail infra logs
 ps: ## Show infra status
 	docker compose ps
 
-ci: lint build test ## Local gate (lint + build + unit tests)
+ci: lint build test archcheck ## Local gate (lint + build + unit tests + arch conformance)
 	@echo "Local CI gate passed. forge drift gate: python .forge/skills/architect-validate/scripts/ci.py --meta meta"
 
 clean: ## Remove build artifacts
