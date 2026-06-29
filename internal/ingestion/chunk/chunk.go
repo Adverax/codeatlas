@@ -105,13 +105,17 @@ func New(p Params) (Chunk, error) {
 	}, nil
 }
 
-// ContentHash returns SHA-256(content + chunk_type + symbol_name) (ADR-0005). It
-// is the deduplication key: an unchanged hash in a prior snapshot reuses the
-// stored embedding (INV-007, FR-017).
+// ContentHash returns SHA-256(content \x00 chunk_type \x00 symbol_name) (ADR-0005).
+// The three fields are joined with a NUL byte separator to prevent field-split
+// collisions (e.g. content="ab",type="c" and content="a",type="bc" would
+// concatenate identically without the separator). It is the deduplication key: an
+// unchanged hash in a prior snapshot reuses the stored embedding (INV-007, FR-017).
 func (c Chunk) ContentHash() string {
 	h := sha256.New()
 	h.Write([]byte(c.content))
+	h.Write([]byte{0})
 	h.Write([]byte(c.chunkType))
+	h.Write([]byte{0})
 	h.Write([]byte(c.symbolName))
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -17,6 +17,7 @@
 package parse
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
@@ -83,8 +84,14 @@ func Chunk(projectID, filePath, language string, content []byte) ([]chunk.Chunk,
 // "markdown" → section splitter, "sql" → SQL text splitter, anything else →
 // bounded-size text splitter. A malformed Markdown front-matter block yields an
 // *Error with Parser="markdown" (AC-010). An all-whitespace file yields no
-// chunks and no error (the orchestrator never indexes it as a chunk).
+// chunks and no error (the orchestrator never indexes it as a chunk). Binary
+// content (NUL byte present) also yields no chunks and no error — binary files
+// are filtered upstream by the structure detector (COMP-010) but the chunker
+// guards defensively.
 func (c *Chunker) Chunk(projectID, filePath, language string, content []byte) ([]chunk.Chunk, error) {
+	if isBinaryContent(content) {
+		return nil, nil
+	}
 	text := string(content)
 	switch strings.ToLower(language) {
 	case "markdown":
@@ -373,4 +380,12 @@ func splitLines(s string) []string {
 // ≤512-token bound (FR-004) and stable across runs for testing.
 func tokenCount(s string) int {
 	return len(strings.Fields(s))
+}
+
+// isBinaryContent reports whether content looks like binary data by checking for
+// a NUL byte, which is the primary indicator of a binary blob. Binary files are
+// excluded upstream by the structure detector (COMP-010); this guard is a
+// defensive second check so the chunker never emits garbage chunks for binary input.
+func isBinaryContent(content []byte) bool {
+	return bytes.IndexByte(content, 0) >= 0
 }

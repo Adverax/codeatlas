@@ -1,0 +1,98 @@
+version: 1
+generated_at: "2026-06-29T17:00:00Z"
+target: "CARD-005 cycle 2 — branch card/005-chunking-embeddings"
+overall_score: 9.0
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/ingestion/embed/embed.go"
+    - "internal/ingestion/embed/rest.go"
+    - "internal/ingestion/embed/hash_embedder.go"
+    - "internal/ingestion/store/store.go"
+    - "internal/ingestion/index/index.go"
+    - "internal/ingestion/chunk/chunk.go"
+    - "internal/platform/config/config.go"
+    - "app/worker/worker.go"
+    - "internal/platform/migrate/migrations/0005_chunks.up.sql"
+    - "internal/platform/migrate/migrations/0005_chunks.down.sql"
+    - "embed/index/chunk/store tests"
+  not_reached:
+    - "internal/ingestion/parse/parse.go (only error-type contract spot-checked)"
+    - "internal/ingestion/job/* orchestrator (out of file scope, CARD-004)"
+  confidence: high
+
+metrics:
+  diff: { files: 19, added: 2581, removed: 8 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/store/store.go", "internal/ingestion/embed/embed.go"]
+  cochange_missing: []
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/platform/config/config.go
+    line: 280
+    title: "Embedding.CallTimeout not validated >0 at config load"
+    description: |
+      Config.Validate() enforces strictly-positive timeouts for HTTP/DB/Redis/Relay
+      (engineering-standards §3) but Embedding.CallTimeout (and BatchSize/Concurrency/
+      MaxRetries) are omitted. A zero/negative value is not rejected at load.
+    suggestion: |
+      Functionally safe today because embed.Options.normalized() applies a 30s default
+      for CallTimeout<=0; for consistency with §3 either add Embedding.CallTimeout to the
+      positiveDurations map or document that embed.normalized() is the authority.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/ingestion/store/store.go
+    line: 67
+    title: "SaveChunk (single-chunk path) now duplicates SaveChunks upsert logic"
+    description: |
+      Production indexing path uses SaveChunks exclusively (index.go:104). SaveChunk is
+      now only exercised by an integration test and carries a near-identical copy of the
+      upsert+member SQL, so the two can drift.
+    suggestion: |
+      Either delete SaveChunk and adapt the integration test to SaveChunks, or have
+      SaveChunk delegate to SaveChunks([]chunk.Chunk{c}) so the SQL lives once.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+
+  - id: F-003
+    severity: info
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/store/store.go
+    line: 127
+    title: "Single per-file tx holds row locks + HNSW maintenance for all chunks"
+    description: |
+      SaveChunks now wraps the whole file in one transaction (correct for atomicity).
+      For a pathologically large file (many ≤512-token chunks) this holds row locks and
+      performs synchronous HNSW graph maintenance per row inside the open tx.
+    suggestion: |
+      Acceptable per card scope (per-file bound). Note for future tuning if files with
+      thousands of chunks appear; HNSW build params (m/ef_construction) tuning is CARD-006/008.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

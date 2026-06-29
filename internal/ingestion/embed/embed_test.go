@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,7 +41,7 @@ func (f *fakeProvider) Embed(_ context.Context, texts []string) ([][]float32, er
 	}
 	dim := f.dim
 	if dim == 0 {
-		dim = 3
+		dim = embed.Dim // default to the schema-bound dimension so Generator's dim check passes
 	}
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
@@ -225,6 +226,38 @@ func TestGenerator_ContextCancelled(t *testing.T) {
 	cancel()
 	if _, err := g.Generate(ctx, "p", items("a")); err == nil {
 		t.Fatal("expected error on cancelled context")
+	}
+}
+
+// TestGenerator_WrongDimension_NonRetryableError verifies that a provider returning
+// a vector whose length != embed.Dim produces a *embed.NonRetryableError with a
+// clear dimension-mismatch message. Retrying a wrong-dimension response would never
+// fix the issue (it is a configuration error), so the error must be non-retryable
+// and the provider must be called exactly once.
+func TestGenerator_WrongDimension_NonRetryableError(t *testing.T) {
+	t.Parallel()
+	// dim=3 simulates a model returning a 3-dim vector instead of the schema-bound Dim.
+	fp := &fakeProvider{dim: 3}
+	g := embed.NewGenerator(fp, nil, embed.Options{MaxRetries: 3, BaseBackoff: time.Millisecond})
+	_, err := g.Generate(context.Background(), "p", items("a"))
+	if err == nil {
+		t.Fatal("expected a dimension-mismatch error, got nil")
+	}
+	var nr *embed.NonRetryableError
+	if !errors.As(err, &nr) {
+		t.Fatalf("err = %v (%T), want *embed.NonRetryableError (wrong dim must be non-retryable)", err, err)
+	}
+	// Must not retry: calling again would return the same wrong dimension.
+	if got := atomic.LoadInt32(&fp.calls); got != 1 {
+		t.Fatalf("provider calls = %d, want 1 (wrong dim must not be retried)", got)
+	}
+	// Error message must identify both the returned and required dimensions.
+	msg := err.Error()
+	if !strings.Contains(msg, "dim=3") {
+		t.Fatalf("error %q should mention the returned dimension (dim=3)", msg)
+	}
+	if !strings.Contains(msg, fmt.Sprintf("%d", embed.Dim)) {
+		t.Fatalf("error %q should mention the required dimension (%d)", msg, embed.Dim)
 	}
 }
 

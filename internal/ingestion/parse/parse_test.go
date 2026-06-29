@@ -10,6 +10,30 @@ import (
 	"github.com/adverax/codeatlas/internal/ingestion/parse"
 )
 
+// TestIngestion_SkipsBinaryDocFiles covers AC-009: a binary file (e.g. a .docx
+// blob with NUL bytes) passed to the chunker yields zero chunks and no error.
+// Binary files are filtered upstream by the structure detector (COMP-010); the
+// chunker also guards defensively so callers never receive garbage chunks.
+func TestIngestion_SkipsBinaryDocFiles(t *testing.T) {
+	t.Parallel()
+	// A realistic binary blob: PNG magic bytes + NUL bytes mixed with printable data,
+	// mirroring what a .docx / compiled binary would look like.
+	binary := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, // PNG magic
+		[]byte("some binary\x00data\x00with\x00nuls and more content here")...)
+
+	for _, lang := range []string{"text", "markdown", "python", "go"} {
+		t.Run(lang, func(t *testing.T) {
+			chunks, err := parse.Chunk("p", "file.bin", lang, binary)
+			if err != nil {
+				t.Fatalf("Chunk(%s): unexpected error for binary input: %v", lang, err)
+			}
+			if len(chunks) != 0 {
+				t.Fatalf("Chunk(%s): got %d chunks for binary input, want 0", lang, len(chunks))
+			}
+		})
+	}
+}
+
 func TestChunkMarkdown_PreservesHeadingPath(t *testing.T) {
 	t.Parallel()
 	md := strings.Join([]string{
@@ -45,9 +69,9 @@ func TestChunkMarkdown_PreservesHeadingPath(t *testing.T) {
 	}
 }
 
-// TestChunkMarkdown_MalformedFrontMatter covers AC-010: a malformed YAML
-// front-matter block yields a parser=markdown error.
-func TestChunkMarkdown_MalformedFrontMatter(t *testing.T) {
+// TestIngestion_HandlesMalformedMarkdownGracefully covers AC-010: a malformed YAML
+// front-matter block yields a parser=markdown error and does not panic (graceful).
+func TestIngestion_HandlesMalformedMarkdownGracefully(t *testing.T) {
 	t.Parallel()
 	for name, md := range map[string]string{
 		"unterminated": "---\ntitle: x\nno closing fence\n",
@@ -83,9 +107,10 @@ func TestChunkMarkdown_ValidFrontMatterStripped(t *testing.T) {
 	}
 }
 
-// TestChunkText_Level1ForUnsupportedLanguage covers AC-011: a 500-line Python file
-// is split into ≥1 text chunks each ≤512 tokens, carrying file_path and line_range.
-func TestChunkText_Level1ForUnsupportedLanguage(t *testing.T) {
+// TestIngestion_Level1TextChunkingForUnsupportedLanguage covers AC-011: a 500-line
+// Python file (unsupported for AST) is split into ≥1 text chunks each ≤512 tokens,
+// carrying file_path and line_range.
+func TestIngestion_Level1TextChunkingForUnsupportedLanguage(t *testing.T) {
 	t.Parallel()
 	var b strings.Builder
 	for i := 0; i < 500; i++ {
@@ -161,7 +186,9 @@ func TestChunkSQL_MigrationOrderMetadata(t *testing.T) {
 	}
 }
 
-func TestChunk_EmptyAndWhitespaceProduceNoChunks(t *testing.T) {
+// TestIngestion_SkipsEmptyFiles covers AC-012: an empty (or all-whitespace) file
+// produces no chunks and no error.
+func TestIngestion_SkipsEmptyFiles(t *testing.T) {
 	t.Parallel()
 	for _, in := range []string{"", "   \n\t\n   \n"} {
 		chunks, err := parse.Chunk("p", "x.txt", "text", []byte(in))

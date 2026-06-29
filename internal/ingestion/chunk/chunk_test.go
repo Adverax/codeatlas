@@ -141,3 +141,41 @@ func TestNew_Validation(t *testing.T) {
 		t.Fatalf("empty content err = %v, want ErrEmptyContent", err)
 	}
 }
+
+// TestContentHash_NULSeparatorPreventsFieldSplitCollision verifies that the NUL
+// byte separator between (content, chunk_type, symbol_name) prevents field-split
+// collisions that would otherwise arise from naive concatenation.
+//
+// Without the separator, content="ab"+type="c"+symbol="d" and
+// content="a"+type="bc"+symbol="d" both produce SHA-256("abcd"), colliding. With
+// the separator they produce SHA-256("ab\x00c\x00d") and SHA-256("a\x00bc\x00d"),
+// which are distinct.
+func TestContentHash_NULSeparatorPreventsFieldSplitCollision(t *testing.T) {
+	t.Parallel()
+	// Pair 1: content splits differently across content/type boundary.
+	c1, err := chunk.New(chunk.Params{ProjectID: "p", Content: "ab", Type: chunk.Type("c"), SymbolName: "d"})
+	if err != nil {
+		t.Fatalf("New c1: %v", err)
+	}
+	c2, err := chunk.New(chunk.Params{ProjectID: "p", Content: "a", Type: chunk.Type("bc"), SymbolName: "d"})
+	if err != nil {
+		t.Fatalf("New c2: %v", err)
+	}
+	if c1.ContentHash() == c2.ContentHash() {
+		t.Fatalf("field-split collision: %q and %q produce the same hash %s; "+
+			"NUL separator must disambiguate", "ab|c|d", "a|bc|d", c1.ContentHash())
+	}
+
+	// Pair 2: content splits across type/symbol boundary.
+	c3, err := chunk.New(chunk.Params{ProjectID: "p", Content: "x", Type: chunk.Type("yz"), SymbolName: "w"})
+	if err != nil {
+		t.Fatalf("New c3: %v", err)
+	}
+	c4, err := chunk.New(chunk.Params{ProjectID: "p", Content: "x", Type: chunk.Type("y"), SymbolName: "zw"})
+	if err != nil {
+		t.Fatalf("New c4: %v", err)
+	}
+	if c3.ContentHash() == c4.ContentHash() {
+		t.Fatalf("field-split collision: %q and %q produce the same hash %s", "x|yz|w", "x|y|zw", c3.ContentHash())
+	}
+}

@@ -156,3 +156,15 @@ members WHERE job_id = S.job_id.
 - `go vet ./...`: clean
 - `make archcheck` (cmd/archcheck): OK — no cross-context import violations
 - Integration-tagged tests compile and skip without `CODEATLAS_DB_DSN`.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 8.0** — 2 important: embedding dimension not validated vs vector(1536) (non-1536 model → cryptic per-chunk DB failure); per-file chunks in N separate txs → orphan members on mid-file failure. Verified clean: no chunk-without-embedding, reuse per-project, secret gate preserved, NFR-006 idempotency. → fix.
+- **Review 2/3 — 9.0** — both resolved, crit 0, imp 0. Dimension fail-fast NonRetryableError (all paths); single-tx-per-file SaveChunks (atomic rollback, no orphans); content_hash NUL-delimited.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC name alignment:** the card's planned `Test:` names were aligned to real tests (4 renames of 1:1 matches + 2 added: IndexesDocumentationTypes, SkipsBinaryDocFiles incl. a defensive NUL-byte guard in the chunker).
+- **AC gate:** PASS — 9 named tests green (AC-008..012, 048..050, 082/NFR-006, 089; INV-006/007 property tests).
+- **Deferred minors (follow-up):** validate Embedding.CallTimeout>0 in config.Validate; dedup SaveChunk vs SaveChunks SQL (delete or delegate); revisit per-file tx lock-hold for files with thousands of chunks.

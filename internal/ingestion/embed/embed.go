@@ -239,6 +239,14 @@ func (g *Generator) embedAll(ctx context.Context, order []string, texts map[stri
 					mu.Unlock()
 					return fmt.Errorf("embed: provider returned an empty vector for hash %s", h)
 				}
+				if len(vecs[i]) != Dim {
+					mu.Unlock()
+					return &NonRetryableError{Err: fmt.Errorf(
+						"embed: embedding model returned dim=%d but the schema requires %d; "+
+							"use a %d-dim model (e.g. text-embedding-3-small) or migrate the vector column",
+						len(vecs[i]), Dim, Dim,
+					)}
+				}
 				out[h] = vecs[i]
 			}
 			mu.Unlock()

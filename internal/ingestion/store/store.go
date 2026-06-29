@@ -107,6 +107,64 @@ ON CONFLICT (job_id, chunk_id) DO NOTHING`, jobID, id)
 	return created, err
 }
 
+// SaveChunks persists ALL of a file's embedded chunks and links them to jobID in a
+// single transaction so a mid-file store error rolls back the entire file — no
+// orphan members are committed (no partial snapshot state). Re-running the same file
+// is idempotent: repeated content_hashes hit the ON CONFLICT path and return
+// created=false (reuse). All chunks MUST carry exactly one embedding (INV-006); an
+// unembedded chunk is rejected before the transaction is opened.
+//
+// created is the count of brand-new chunk rows (never seen before in this project);
+// reused is the count of rows that already existed (content-addressed reuse,
+// NFR-006). The two always sum to len(chunks).
+func (s *Store) SaveChunks(ctx context.Context, jobID string, chunks []chunk.Chunk) (created, reused int, err error) {
+	// Pre-validate all chunks before opening the transaction (fail-fast INV-006).
+	for i, c := range chunks {
+		if !c.HasEmbedding() {
+			return 0, 0, fmt.Errorf("store: refusing to persist chunk %d without an embedding (INV-006)", i)
+		}
+	}
+	err = s.withinTx(ctx, func(tx pgx.Tx) error {
+		for _, c := range chunks {
+			vecLit := encodeVector(c.Embedding())
+			var (
+				id        string
+				wasInsert bool
+			)
+			if qerr := tx.QueryRow(ctx, `
+INSERT INTO ingestion_chunks
+    (id, project_id, content_hash, file_path, start_line, end_line,
+     chunk_type, symbol_name, language, content, heading_path, embedding)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector)
+ON CONFLICT (project_id, content_hash)
+    DO UPDATE SET content_hash = EXCLUDED.content_hash
+RETURNING id, (xmax = 0) AS inserted`,
+				uuid.NewString(), c.ProjectID(), c.ContentHash(), c.FilePath(),
+				c.StartLine(), c.EndLine(), string(c.Type()), c.SymbolName(),
+				c.Language(), c.Content(), c.HeadingPathString(), vecLit,
+			).Scan(&id, &wasInsert); qerr != nil {
+				return fmt.Errorf("store: upsert chunk: %w", qerr)
+			}
+			if wasInsert {
+				created++
+			} else {
+				reused++
+			}
+			if _, lexec := tx.Exec(ctx, `
+INSERT INTO ingestion_chunk_members (job_id, chunk_id)
+VALUES ($1, $2)
+ON CONFLICT (job_id, chunk_id) DO NOTHING`, jobID, id); lexec != nil {
+				return fmt.Errorf("store: link chunk member: %w", lexec)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return created, reused, nil
+}
+
 // CountChunksByJob returns the number of chunks linked to a job (its snapshot's
 // membership). Used by tests and consistency checks.
 func (s *Store) CountChunksByJob(ctx context.Context, jobID string) (int, error) {

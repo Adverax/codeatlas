@@ -54,6 +54,64 @@ func embeddedChunk(t *testing.T, projectID, content string) chunk.Chunk {
 	return embedded
 }
 
+// TestIntegration_SaveChunks_AtomicAndIdempotent verifies the SaveChunks contract:
+// all chunks for a file are persisted in one transaction (atomic), a second call
+// with the same chunks creates zero new rows (idempotent, NFR-006), and a call with
+// an unembedded chunk is rejected before any DB write (INV-006 fail-fast).
+func TestIntegration_SaveChunks_AtomicAndIdempotent(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+
+	projectID := uuid.NewString()
+	jobID := uuid.NewString()
+	chunks := []chunk.Chunk{
+		embeddedChunk(t, projectID, "chunk-alpha"),
+		embeddedChunk(t, projectID, "chunk-beta"),
+		embeddedChunk(t, projectID, "chunk-gamma"),
+	}
+
+	created, reused, err := s.SaveChunks(ctx, jobID, chunks)
+	if err != nil {
+		t.Fatalf("SaveChunks: %v", err)
+	}
+	if created != 3 || reused != 0 {
+		t.Fatalf("first SaveChunks: created=%d reused=%d, want 3/0", created, reused)
+	}
+	if n, _ := s.CountChunksByJob(ctx, jobID); n != 3 {
+		t.Fatalf("CountChunksByJob = %d, want 3", n)
+	}
+
+	// Idempotency: same chunks, new job — zero new rows, 3 reused.
+	jobID2 := uuid.NewString()
+	created2, reused2, err := s.SaveChunks(ctx, jobID2, chunks)
+	if err != nil {
+		t.Fatalf("second SaveChunks: %v", err)
+	}
+	if created2 != 0 || reused2 != 3 {
+		t.Fatalf("second SaveChunks: created=%d reused=%d, want 0/3 (NFR-006)", created2, reused2)
+	}
+	if n, _ := s.CountChunksByProject(ctx, projectID); n != 3 {
+		t.Fatalf("CountChunksByProject = %d, want 3 (zero duplicate rows)", n)
+	}
+	if n, _ := s.CountChunksByJob(ctx, jobID2); n != 3 {
+		t.Fatalf("job2 CountChunksByJob = %d, want 3", n)
+	}
+
+	// INV-006 fail-fast: an unembedded chunk in the batch must be rejected before
+	// any DB write — no state from a previous call is disturbed.
+	rawChunk, _ := chunk.New(chunk.Params{ProjectID: projectID, Content: "no-embed", Type: chunk.TypeText,
+		FilePath: "f.txt", Language: "text", StartLine: 1, EndLine: 1})
+	jobID3 := uuid.NewString()
+	_, _, err = s.SaveChunks(ctx, jobID3, []chunk.Chunk{chunks[0], rawChunk})
+	if err == nil {
+		t.Fatal("SaveChunks with unembedded chunk must return an error (INV-006)")
+	}
+	// Nothing committed for job3 (pre-validation aborted before tx open).
+	if n, _ := s.CountChunksByJob(ctx, jobID3); n != 0 {
+		t.Fatalf("job3 CountChunksByJob = %d, want 0 (pre-validation rollback)", n)
+	}
+}
+
 // TestIntegration_StoreChunkAndReadBack stores a chunk+embedding in pgvector and
 // reads the embedding back via the reuse lookup, then proves reuse (idempotent
 // re-save) and the INV-006 audit (zero chunks without an embedding).

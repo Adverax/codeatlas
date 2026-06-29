@@ -35,10 +35,11 @@ type Embedder interface {
 	Generate(ctx context.Context, projectID string, items []embed.Item) (embed.Result, error)
 }
 
-// ChunkWriter persists an embedded chunk and links it to a job (satisfied by
-// *store.Store).
+// ChunkWriter persists all of a file's embedded chunks and links them to a job in a
+// single transaction (satisfied by *store.Store). A mid-file error rolls back the
+// entire file — no orphan members are committed (INV-007).
 type ChunkWriter interface {
-	SaveChunk(ctx context.Context, jobID string, c chunk.Chunk) (created bool, err error)
+	SaveChunks(ctx context.Context, jobID string, chunks []chunk.Chunk) (created, reused int, err error)
 }
 
 // Indexer is the real chunk+embed stage. It satisfies job.Indexer.
@@ -89,14 +90,19 @@ func (ix *Indexer) Index(ctx context.Context, req job.IndexRequest) (job.IndexRe
 		return job.IndexResult{}, &job.IndexError{Parser: "embedding", Err: err}
 	}
 
+	// Attach embeddings to all chunks before the single-tx persist so a store error
+	// rolls back the entire file (no orphan members committed).
+	embedded := make([]chunk.Chunk, len(distinct))
 	for i, c := range distinct {
-		embedded, eerr := c.Embed(res.Vectors[i])
+		ec, eerr := c.Embed(res.Vectors[i])
 		if eerr != nil {
 			return job.IndexResult{}, &job.IndexError{Parser: "embedding", Err: eerr}
 		}
-		if _, serr := ix.writer.SaveChunk(ctx, req.JobID, embedded); serr != nil {
-			return job.IndexResult{}, &job.IndexError{Parser: "store", Err: serr}
-		}
+		embedded[i] = ec
+	}
+
+	if _, _, serr := ix.writer.SaveChunks(ctx, req.JobID, embedded); serr != nil {
+		return job.IndexResult{}, &job.IndexError{Parser: "store", Err: serr}
 	}
 
 	return job.IndexResult{

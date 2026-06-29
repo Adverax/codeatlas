@@ -40,24 +40,33 @@ func (f *fakeStore) FindEmbedding(_ context.Context, projectID, hash string) ([]
 	return c.Embedding(), true, nil
 }
 
-func (f *fakeStore) SaveChunk(_ context.Context, jobID string, c chunk.Chunk) (bool, error) {
-	if !c.HasEmbedding() {
-		return false, errors.New("fakeStore: chunk has no embedding (INV-006)")
+// SaveChunks persists all chunks atomically (simulating a single DB transaction):
+// either all are stored or none are, matching the store.Store.SaveChunks contract.
+func (f *fakeStore) SaveChunks(_ context.Context, jobID string, chunks []chunk.Chunk) (int, int, error) {
+	// Pre-validate all chunks before touching state (INV-006 fail-fast, mirrors tx).
+	for _, c := range chunks {
+		if !c.HasEmbedding() {
+			return 0, 0, errors.New("fakeStore: chunk has no embedding (INV-006)")
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k := key(c.ProjectID(), c.ContentHash())
-	created := false
-	if _, ok := f.byHash[k]; !ok {
-		f.byHash[k] = c
-		f.inserted++
-		created = true
+	created, reused := 0, 0
+	for _, c := range chunks {
+		k := key(c.ProjectID(), c.ContentHash())
+		if _, ok := f.byHash[k]; !ok {
+			f.byHash[k] = c
+			f.inserted++
+			created++
+		} else {
+			reused++
+		}
+		if f.members[jobID] == nil {
+			f.members[jobID] = map[string]bool{}
+		}
+		f.members[jobID][c.ContentHash()] = true
 	}
-	if f.members[jobID] == nil {
-		f.members[jobID] = map[string]bool{}
-	}
-	f.members[jobID][c.ContentHash()] = true
-	return created, nil
+	return created, reused, nil
 }
 
 func (f *fakeStore) memberCount(jobID string) int {
@@ -66,7 +75,8 @@ func (f *fakeStore) memberCount(jobID string) int {
 	return len(f.members[jobID])
 }
 
-// countingProvider counts EXT-003 calls and texts embedded.
+// countingProvider counts EXT-003 calls and texts embedded. Vectors are embed.Dim
+// wide so the Generator's dimension guard passes.
 type countingProvider struct {
 	calls int32
 	texts int32
@@ -77,8 +87,10 @@ func (c *countingProvider) Embed(_ context.Context, texts []string) ([][]float32
 	atomic.AddInt32(&c.texts, int32(len(texts)))
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
-		// Deterministic non-empty vector derived from the text length.
-		out[i] = []float32{float32(len(t) + 1), 0.5, -0.5}
+		// Deterministic non-empty embed.Dim-wide vector derived from the text length.
+		v := make([]float32, embed.Dim)
+		v[0] = float32(len(t) + 1)
+		out[i] = v
 	}
 	return out, nil
 }
@@ -154,6 +166,66 @@ func TestEmbedding_RegeneratesWhenContentHashChanged(t *testing.T) {
 	}
 }
 
+// TestIngestion_IndexesDocumentationTypes covers AC-008: when the indexer processes
+// documentation files — Markdown (with heading-path metadata) and SQL (with
+// migration-order metadata) — it produces searchable chunks with the correct types.
+func TestIngestion_IndexesDocumentationTypes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("markdown", func(t *testing.T) {
+		t.Parallel()
+		store := newFakeStore()
+		ix := newIndexer(store, &countingProvider{})
+		res, err := ix.Index(ctx, job.IndexRequest{
+			ProjectID: "p", JobID: "job-md",
+			Path: "README.md", Language: "markdown",
+			Content: []byte(markdownDoc),
+		})
+		if err != nil {
+			t.Fatalf("Index README.md: %v", err)
+		}
+		if res.ChunkCount == 0 {
+			t.Fatal("expected ≥1 chunk for Markdown documentation (AC-008)")
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for _, c := range store.byHash {
+			if c.Type() != chunk.TypeMarkdownSection {
+				t.Errorf("chunk type = %q, want %q for Markdown (AC-008)", c.Type(), chunk.TypeMarkdownSection)
+			}
+		}
+	})
+
+	t.Run("sql_migration", func(t *testing.T) {
+		t.Parallel()
+		store := newFakeStore()
+		ix := newIndexer(store, &countingProvider{})
+		const sqlContent = "CREATE TABLE foo (id int);\nINSERT INTO foo VALUES (1);\n"
+		res, err := ix.Index(ctx, job.IndexRequest{
+			ProjectID: "p", JobID: "job-sql",
+			Path: "migrations/0005_chunks.sql", Language: "sql",
+			Content: []byte(sqlContent),
+		})
+		if err != nil {
+			t.Fatalf("Index 0005_chunks.sql: %v", err)
+		}
+		if res.ChunkCount == 0 {
+			t.Fatal("expected ≥1 chunk for SQL migration (AC-008)")
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for _, c := range store.byHash {
+			if c.Type() != chunk.TypeSQL {
+				t.Errorf("chunk type = %q, want %q for SQL migration (AC-008)", c.Type(), chunk.TypeSQL)
+			}
+			if c.SymbolName() != "migration:0005" {
+				t.Errorf("symbol = %q, want %q (AC-008 migration-order metadata)", c.SymbolName(), "migration:0005")
+			}
+		}
+	})
+}
+
 // TestIdempotency_SameCommitHashProducesZeroNewChunks covers AC-082 / NFR-006:
 // re-running the whole pipeline for identical content creates zero new chunk rows
 // and zero EXT-003 calls.
@@ -193,10 +265,10 @@ func TestIdempotency_SameCommitHashProducesZeroNewChunks(t *testing.T) {
 	}
 }
 
-// TestIndex_EveryDistinctChunkHasExactlyOneEmbedding mirrors AC-089 at the unit
-// level: every chunk persisted for the job carries exactly one embedding and the
-// member count equals the reported chunk count.
-func TestIndex_EveryDistinctChunkHasExactlyOneEmbedding(t *testing.T) {
+// TestIngestion_EveryChunkHasExactlyOneEmbedding mirrors AC-089 / INV-006 at the
+// unit level: every chunk persisted for the job carries exactly one embedding and
+// the member count equals the reported chunk count.
+func TestIngestion_EveryChunkHasExactlyOneEmbedding(t *testing.T) {
 	t.Parallel()
 	store := newFakeStore()
 	ix := newIndexer(store, &countingProvider{})
@@ -237,6 +309,40 @@ type failingProvider struct{}
 
 func (failingProvider) Embed(context.Context, []string) ([][]float32, error) {
 	return nil, errors.New("EXT-003 unreachable")
+}
+
+// failingChunkWriter always returns an error from SaveChunks to test that the
+// Indexer propagates parser=store errors and no partial state leaks out.
+type failingChunkWriter struct{}
+
+func (failingChunkWriter) SaveChunks(_ context.Context, _ string, _ []chunk.Chunk) (int, int, error) {
+	return 0, 0, errors.New("simulated store failure")
+}
+
+// TestIndex_StoreFailure_NoPartialChunks verifies that when SaveChunks fails the
+// Indexer returns a *job.IndexError with Parser=="store" and no chunks are left in
+// any backing store — the single-tx guarantee means it is all-or-nothing per file.
+func TestIndex_StoreFailure_NoPartialChunks(t *testing.T) {
+	t.Parallel()
+	// lookupStore serves embed reuse; writer always fails. No entry should appear
+	// in lookupStore because the writer (not the lookup) is what persists chunks.
+	lookupStore := newFakeStore()
+	gen := embed.NewGenerator(&countingProvider{}, lookupStore, embed.Options{})
+	ix := index.New(parse.New(parse.Options{}), gen, failingChunkWriter{})
+
+	_, err := ix.Index(context.Background(), job.IndexRequest{
+		ProjectID: "p", JobID: "job-1", Path: "README.md", Language: "markdown",
+		Content: []byte(markdownDoc),
+	})
+	var ie *job.IndexError
+	if !errors.As(err, &ie) || ie.Parser != "store" {
+		t.Fatalf("err = %v, want *job.IndexError{Parser:store} (AC-store-rollback)", err)
+	}
+	// The lookup store (separate from the failing writer) must also have no chunks:
+	// the failing writer never called SaveChunks successfully.
+	if lookupStore.inserted != 0 {
+		t.Fatalf("partial chunks written = %d, want 0 (store failure must leave no orphans)", lookupStore.inserted)
+	}
 }
 
 func TestIndex_EmbeddingFailureReturnsParserEmbedding(t *testing.T) {

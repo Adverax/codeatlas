@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS ingestion_chunks (
     content      TEXT         NOT NULL,
     heading_path TEXT         NOT NULL DEFAULT '',
     -- INV-006: exactly one embedding per chunk (NOT NULL inline vector).
+    -- COUPLING: vector(1536) is tied to embed.Dim = 1536 in
+    -- internal/ingestion/embed/hash_embedder.go. If you change the embedding model
+    -- to one that returns a different number of dimensions (e.g.
+    -- text-embedding-3-large = 3072), you MUST add a new migration to ALTER the
+    -- column width and update embed.Dim accordingly. The runtime will reject any
+    -- model returning a mismatched dimension with a non-retryable error.
     embedding    vector(1536) NOT NULL,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
     -- INV-007: content_hash is unique within a project (and therefore within any
