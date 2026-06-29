@@ -1,21 +1,21 @@
 # CARD-004: Ingestion pipeline core
 
-**Status:** ready
+**Status:** done
 **Priority:** P1
 **Category:** enabler
 **Estimate:** 3d
 **Revision pending:** false
 **Skill:** golang-pro
 **TDD:** —
-**Branch:** card/004-ingestion-pipeline-core
+**Branch:** card/004-ingestion-core
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-001, CARD-003
-**Review score:** —
-**Started:** —
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Review score:** 8.5
+**Started:** 2026-06-29T13:21:49Z
+**Closed:** 2026-06-29T17:10:01Z
+**Actual:** 0.5d
+**Merge commit:** df55ce3
 **Blocked by:** —
 
 ## What to implement

@@ -1,34 +1,19 @@
-wave: 4
+wave: 5
 mode: interactive
 active:
-  - id: CARD-004
-    phase: review
-    review_cycle: 2          # cycle 1 = 5.5, cycle 2 = 7.0; cycle-2 fixes PENDING then final review (cycle 3)
-    branch: card/004-ingestion-core
-    worktree: ../codeatlas-card-004
-    branch_tip: 6e24962      # wip: cycle-1 fixes committed; cycle-2 fixes NOT yet applied
-    started: 2026-06-29T13:21:49Z
-    resume_note: >
-      CARD-004 paused mid-review at session limit (resets 19:30 Kiev). Branch tip 6e24962
-      holds the cycle-1 fixes (crash-recovery janitor, PAT off-disk, IngestionJobFailed,
-      DB single-writer guards) — verified green at review cycle 2 (7.0). REMAINING before
-      merge: apply review cycle-2 fixes then run the FINAL review (cycle 3):
-        F-001 emit IngestionJobStarted exactly once (only on pending->running; reclaim re-entry = resume, no event); keep commit_hash consistent.
-        F-002 pass git http.extraHeader via child-process ENV (GIT_CONFIG_COUNT/KEY_0/VALUE_0), NOT argv — off /proc/<pid>/cmdline.
-        F-003 bound shutdown queue ops: context.WithTimeout(WithoutCancel(ctx),5s) for ReclaimExpired/Ack/Nack.
-        minors: owner-fence Ack/Nack/Heartbeat in Lua; Observer.IngestionJobFailed metric; ReclaimExpired LIMIT; runGit error label.
-      Then: build gate (go build/-tags=integration/test/-race/vet + make archcheck) -> review cycle 3 -> if >=8 & 0 crit/imp: AC gate (run named tests) -> readme -> commit -> ff-merge onto main -> close CARD-004 -> Wave 4 done.
+  - id: CARD-005
+    phase: implementation
+    branch: card/005-chunking-embeddings
+    worktree: ../codeatlas-card-005
+    started: 2026-06-29T17:10:55Z
+  - id: CARD-017
+    phase: implementation
+    branch: card/017-worker-scaleout
+    worktree: ../codeatlas-card-017
+    started: 2026-06-29T17:10:55Z
 completed_waves:
-  - wave: 1
-    cards: [CARD-001]
-    smoke_test: pass
-  - wave: 2
-    cards: [CARD-002, CARD-016]
-    smoke_test: pass
-  - wave: 3
-    cards: [CARD-003]
-    smoke_test: pass
-next_wave:
-  wave: 5
-  cards: [CARD-005, CARD-017]   # parallel; both depend on CARD-004 — start AFTER ~19:40 per user
-last_updated: 2026-06-29T14:12:00Z
+  - {wave: 1, cards: [CARD-001], smoke_test: pass}
+  - {wave: 2, cards: [CARD-002, CARD-016], smoke_test: pass}
+  - {wave: 3, cards: [CARD-003], smoke_test: pass}
+  - {wave: 4, cards: [CARD-004], smoke_test: pass}
+last_updated: 2026-06-29T17:10:55Z
