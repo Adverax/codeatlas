@@ -1,21 +1,21 @@
 # CARD-005: Chunking & embeddings (text-level) + chunk store
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P1
 **Category:** feature
 **Estimate:** 3d
 **Revision pending:** false
 **Skill:** golang-pro
 **TDD:** —
-**Branch:** card/005-chunking-embeddings-text
-**Worktree:** ../codeatlas-card-005
+**Branch:** card/005-chunking-embeddings
+**Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-004
-**Review score:** —
+**Review score:** 9.0
 **Started:** 2026-06-29T17:10:55Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-29T18:02:45Z
+**Actual:** 0.1d
+**Merge commit:** c6e384a
 **Blocked by:** —
 
 ## What to implement
