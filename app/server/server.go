@@ -18,6 +18,10 @@ import (
 	"github.com/adverax/codeatlas/internal/platform/config"
 	"github.com/adverax/codeatlas/internal/platform/postgres"
 	"github.com/adverax/codeatlas/internal/platform/redisclient"
+	projectmanagement "github.com/adverax/codeatlas/internal/projectmanagement"
+	"github.com/adverax/codeatlas/internal/projectmanagement/githost"
+	"github.com/adverax/codeatlas/internal/projectmanagement/httpapi"
+	pmrepo "github.com/adverax/codeatlas/internal/projectmanagement/repository"
 )
 
 // Run starts the HTTP server and blocks until ctx is cancelled (e.g. SIGINT /
@@ -81,6 +85,28 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		mux.Handle("/api/", auth.Gateway(verifier, logger)(protected))
 		logger.Info("auth gateway enabled",
 			slog.String("signing_method", cfg.Auth.SigningMethod))
+
+		// CTX-001 Project Management endpoints (FR-001/FR-002/FR-020), mounted on
+		// the auth-gated /api/ subtree. The PAT cipher is built from the configured
+		// encryption key; when absent a null cipher disables repository connection
+		// (connect returns 500) while the other endpoints still operate.
+		var cipher pmrepo.Cipher = pmrepo.UnavailableCipher{}
+		if cfg.ProjectsEncryptionKey != "" {
+			c, cerr := pmrepo.NewAESGCMCipherFromHex(cfg.ProjectsEncryptionKey)
+			if cerr != nil {
+				return cerr
+			}
+			cipher = c
+		} else {
+			logger.Warn("projects: no encryption key configured; repository connection disabled")
+		}
+		pmSvc := projectmanagement.NewService(
+			projectmanagement.NewPgRepository(pool),
+			githost.NewGitHub(),
+			cipher,
+			logger,
+		)
+		httpapi.Mount(protected, pmSvc)
 	} else {
 		logger.Warn("auth gateway disabled: no signing key configured; protected routes are not mounted")
 	}

@@ -35,6 +35,11 @@ type Config struct {
 	// Prometheus scrapes. It is separate from the main HTTP server so each
 	// process can be scraped independently (NFR-009).
 	WorkerMetricsAddr string `yaml:"worker_metrics_addr"`
+	// ProjectsEncryptionKey is the hex-encoded 32-byte (64 hex chars) AES-256 key
+	// used to encrypt repository PATs at rest (CTX-001, FR-001/NFR-005). Optional:
+	// when empty, repository connection is disabled and other endpoints still run.
+	// Read from CODEATLAS_PROJECTS_ENCRYPTION_KEY; never logged.
+	ProjectsEncryptionKey string `yaml:"projects_encryption_key"`
 }
 
 // HTTPConfig configures the health/readiness HTTP server. Feature endpoints are
@@ -184,6 +189,8 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 	setString(&cfg.Auth.PrivateKeyPEM, getenv("CODEATLAS_AUTH_PRIVATE_KEY_PEM"))
 	setString(&cfg.Auth.PublicKeyPEM, getenv("CODEATLAS_AUTH_PUBLIC_KEY_PEM"))
 	setString(&cfg.Auth.Issuer, getenv("CODEATLAS_AUTH_ISSUER"))
+
+	setString(&cfg.ProjectsEncryptionKey, getenv("CODEATLAS_PROJECTS_ENCRYPTION_KEY"))
 
 	for _, e := range []envDuration{
 		{"CODEATLAS_AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL},

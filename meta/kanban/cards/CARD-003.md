@@ -120,4 +120,53 @@ On successful `ConnectRepository`, publish `RepositoryConnected` and `ReindexTri
 
 ## Worktree notes
 
-—
+### Implementation (golang-pro)
+
+Implemented CTX-001 Project Management under `internal/projectmanagement/`.
+
+**Aggregates & domain**
+- `project/` (COMP-001): `Project` aggregate (AGG-001), `Status` lifecycle, INV-001
+  (indexed ⇔ valid completed-job witness; `RemoveCompletedJob` reverts — AC-086) and
+  INV-002 (`EnsureCanStartIngestion` needs repository_url — AC-087). Property tests for
+  both invariants + table-driven validation.
+- `repository/` (COMP-002): `Connection` aggregate + AES-256-GCM `Cipher`; PAT encrypted
+  at rest, never plaintext (`UnavailableCipher` fails closed when no key).
+- `config/` (COMP-004): `ExclusionRules` (glob validation AC-006, `!` override AC-007,
+  default node_modules exclusion AC-005) + `LLMDataPolicy` enum (AC-058/059 semantics).
+
+**Port + adapter (ADR-0001)**
+- `githost/` (COMP-003): generic `Provider` port + `GitHub` adapter (URL+PAT, REST
+  metadata). Timeouts, bounded retries with backoff+jitter, no token logging. Maps
+  404/401/403 → `ErrRepositoryNotFound` (AC-002), timeout/5xx → `ErrGitHostUnavailable`
+  (AC-003).
+
+**Application + persistence + events**
+- Root pkg `Service` (CreateProject/ConnectRepository/ConfigureExclusionRules/
+  ConfigureLLMDataPolicy/TriggerReindex); `Repository`/`Tx` unit-of-work ports; pgx
+  adapter `PgRepository`.
+- `events/` (COMP-006): typed constructors + `Write` that publishes via
+  `internal/platform/events.Write` **in the same tx** as the aggregate change
+  (ADR-0006/0011). Command→event mapping per events.yml: CreateProject→ProjectCreated,
+  ConnectRepository→RepositoryConnected (POL-001), ConfigureExclusionRules→
+  ExclusionRulesConfigured, ConfigureLLMDataPolicy→LLMDataPolicyConfigured,
+  TriggerReindex→ReindexTriggered (POL-002). Ingestion is NOT called synchronously.
+
+**HTTP (contract-first)**
+- OpenAPI spec at `api/openapi.yaml`. Handlers in `httpapi/` mounted on the auth-gated
+  `/api/` subtree, wired in `app/server/server.go`. FR-019 enforced via
+  `auth.FromContext`/`auth.Authorize`: create requires ≥member (AC-004), project-scoped
+  ops require ≥member, LLM policy requires owner/admin (AC-060). ConnectRepository &
+  TriggerReindex return 202 (ADR-0006); CreateProject 201.
+
+**Migration**: `internal/platform/migrate/migrations/0003_projects.{up,down}.sql` —
+projects, repository_connections (encrypted_token BYTEA), project_exclusion_rules.
+Config: `CODEATLAS_PROJECTS_ENCRYPTION_KEY` (hex-32B AES key).
+
+**Tests**: unit + contract tests for all named ACs (AC-001..004, 005..007, 058..060,
+086, 087); property tests for INV-001/INV-002; githost table tests (httptest);
+integration test (`//go:build integration`) runs migration + persists Project +
+asserts ProjectCreated outbox row lands in the same tx.
+
+**Results**: `go build ./...` ✓, `go test ./...` ✓ (unit, no infra), `go vet ./...` ✓,
+`make archcheck` ✓ (no cross-context imports). AC-058's full LLM-blocking enforcement is
+CARD-011's job (CTX-003); stored policy + semantics covered here.

@@ -1,0 +1,270 @@
+openapi: 3.0.3
+info:
+  title: codeatlas API
+  version: 0.1.0
+  description: >
+    HTTP contract for codeatlas. This document is contract-first: handlers are
+    implemented against it. All /api/* endpoints sit behind the JWT gateway
+    (ADR-0012); the verified principal (user_id, project_id, organization_id,
+    role) is injected into the request context and the FR-019 ownership/role
+    filter is applied per endpoint.
+
+servers:
+  - url: /
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: projects
+    description: CTX-001 Project Management (FR-001, FR-002, FR-020)
+
+paths:
+  /api/projects:
+    post:
+      tags: [projects]
+      summary: Create a project (CMD-001)
+      operationId: createProject
+      description: >
+        Creates a Project owned by the authenticated principal. Requires at least
+        the `member` role (a `viewer` is denied, AC-004). Emits ProjectCreated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectRequest'
+      responses:
+        '201':
+          description: Project created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateProjectResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/projects/{id}/repository:
+    post:
+      tags: [projects]
+      summary: Connect a Git repository (CMD-002)
+      operationId: connectRepository
+      description: >
+        Validates the repository URL + PAT against the Git host (ADR-0001) and
+        stores the connection with the PAT encrypted at rest. Returns 202: the
+        IngestionJob starts asynchronously off the RepositoryConnected event
+        (ADR-0006, POL-001). The PAT is never logged or echoed.
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectRepositoryRequest'
+      responses:
+        '202':
+          description: Repository connected; ingestion will start asynchronously.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: >
+            Repository not found / inaccessible (code repository_not_found, AC-002)
+            or repository_url required (code repository_url_required, AC-087).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: Git host unavailable (code git_host_unavailable, AC-003).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/projects/{id}/exclusions:
+    post:
+      tags: [projects]
+      summary: Configure exclusion rules (CMD-003)
+      operationId: configureExclusionRules
+      description: >
+        Validates the glob patterns for syntactic correctness (AC-006) and stores
+        them. Emits ExclusionRulesConfigured.
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureExclusionsRequest'
+      responses:
+        '200':
+          description: Exclusion rules configured.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Invalid exclusion pattern (code invalid_exclusion_pattern, AC-006).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/projects/{id}/llm-policy:
+    put:
+      tags: [projects]
+      summary: Configure the LLM data policy (CMD-005)
+      operationId: configureLLMDataPolicy
+      description: >
+        Sets the per-project LLM data policy (FR-020). Requires the `owner`
+        (admin) role; a non-admin is denied (AC-060). Stores the policy;
+        enforcement at the LLM call site is CTX-003's responsibility (AC-058).
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureLLMPolicyRequest'
+      responses:
+        '200':
+          description: Policy configured.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Invalid policy value (code invalid_policy_value, AC-059).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/projects/{id}/reindex:
+    post:
+      tags: [projects]
+      summary: Trigger a reindex (CMD-004)
+      operationId: triggerReindex
+      description: >
+        Publishes ReindexTriggered; a new IngestionJob starts asynchronously
+        (ADR-0006, POL-002). Requires a connected repository (INV-002).
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '202':
+          description: Reindex accepted; ingestion will start asynchronously.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Repository not connected (code repository_url_required).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    ProjectId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Malformed request (code invalid_request).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid token (code unauthorized).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Insufficient permission (code forbidden).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    CreateProjectRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        organization_id:
+          type: string
+          description: Optional; defaults to the principal's organization.
+    CreateProjectResponse:
+      type: object
+      required: [project_id, status]
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+    ConnectRepositoryRequest:
+      type: object
+      required: [repository_url, token]
+      properties:
+        repository_url:
+          type: string
+          example: https://github.com/acme/repo
+        token:
+          type: string
+          description: Personal access token with repository read scope. Never stored in plaintext.
+        branch:
+          type: string
+          description: Optional; defaults to the repository's default branch.
+    ConfigureExclusionsRequest:
+      type: object
+      required: [patterns]
+      properties:
+        patterns:
+          type: array
+          items:
+            type: string
+          example: ["node_modules/", "vendor/", "!vendor/"]
+    ConfigureLLMPolicyRequest:
+      type: object
+      required: [policy_value]
+      properties:
+        policy_value:
+          type: string
+          enum: [allow_external_llm, deny_external_llm, mask_sensitive_data]
+    StatusResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
