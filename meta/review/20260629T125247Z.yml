@@ -1,0 +1,165 @@
+version: 1
+generated_at: "2026-06-29T12:52:47Z"
+target: "card/003-project-management (CARD-003, CTX-001 Project Management)"
+overall_score: 7.5
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/projectmanagement/
+    - internal/platform/auth/principal.go
+    - internal/platform/config/config.go
+    - internal/platform/events/outbox.go
+    - app/server/server.go
+    - api/openapi.yaml
+    - internal/platform/migrate/migrations/0003_projects.up.sql
+  not_reached:
+    - internal/platform/events/store_pg.go (relay side; only signature checked)
+  confidence: high
+
+metrics:
+  diff: { files: 26, added: 2868, removed: 11 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+
+root_causes:
+  - id: RC-1
+    title: "githost adapter ignores the repository_url host/scheme"
+    finding_ids: [F-001, F-003, F-004]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: compliance
+    type: gap
+    file: internal/projectmanagement/githost/github.go
+    line: 70
+    title: "repository_url host/scheme is not validated or pinned to github.com"
+    description: |
+      parseGitHubURL extracts only owner/repo from u.Path and discards u.Host and
+      u.Scheme; the outbound request always targets the fixed apiBase
+      (https://api.github.com). This means the accessibility check (AC-002/AC-003)
+      validates a *different* repository than the one stored: a caller can submit
+      https://internal.evil/acme/repo (or http://, ssh://, file://) and it is
+      "validated" against github.com/acme/repo, then persisted verbatim into
+      repository_connections.repository_url and the RepositoryConnected event. The
+      adapter itself is not SSRF-vulnerable (apiBase is fixed), but it accepts and
+      stores an unvalidated host that CTX-002 will later clone from — the exact
+      repository_url validation the card calls out.
+    suggestion: |
+      In parseGitHubURL, require u.Scheme == "https" and u.Host == "github.com"
+      (or an allow-listed host set for the adapter), returning
+      ErrInvalidRepositoryURL otherwise.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-002
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: internal/projectmanagement/httpapi/handlers_test.go
+    line: 195
+    title: "No 401 unauthenticated contract test for the endpoints"
+    description: |
+      Handlers implement the missing-principal 401 path (createProject and
+      authorize), but no test exercises a request with no auth.Principal in
+      context. The card's review focus and engineering-standards require a
+      contract test per endpoint including the unauth (401) case. The 403 and
+      cross-project IDOR cases ARE covered.
+    suggestion: |
+      Add a table case that calls each endpoint with p=nil and asserts 401 +
+      code "unauthorized".
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/projectmanagement/githost/github.go
+    line: 70
+    title: "owner/repo interpolated into URL path without escaping"
+    description: |
+      endpoint is built with fmt.Sprintf("%s/repos/%s/%s", ...) using owner/repo
+      taken from the decoded URL path; they are not url.PathEscape'd. Low impact
+      because the host is fixed, but odd path segments can alter the GitHub API
+      path requested.
+    suggestion: "url.PathEscape(owner)/url.PathEscape(repo) when building endpoint."
+    confidence: medium
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: gap
+    file: api/openapi.yaml
+    line: 75
+    title: "invalid_repository_url error code not documented in 422 response"
+    description: |
+      toError can return code "invalid_repository_url" (422) but the OpenAPI 422
+      description for connectRepository lists only repository_not_found and
+      repository_url_required. Minor spec/impl drift.
+    suggestion: "Add invalid_repository_url to the 422 description (or remove the path that emits it after F-001)."
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: app/server/server.go
+    line: 110
+    title: "Cipher-unavailable path makes an external GitHub call (with PAT) then returns generic 500"
+    description: |
+      When no encryption key is configured, ConnectRepository still calls
+      s.host.ValidateRepository first (sending the user's PAT to GitHub) and only
+      then fails at NewConnection with ErrCipherUnavailable, which toError does not
+      map, yielding a generic 500 internal_error. Deployment-misconfig path, but it
+      wastes an external call with the secret and gives an opaque error.
+    suggestion: |
+      Fail closed before the external call when cipher is UnavailableCipher, and
+      map ErrCipherUnavailable to a 503/precondition error code.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-006
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/projectmanagement/httpapi/handlers_test.go
+    line: 43
+    title: "fakeRepo.WithinTx rollback snapshots only projects+events"
+    description: |
+      The fake unit-of-work rolls back projects and events on error but not
+      policies, rules, or conns. Atomicity of connection/exclusion/policy writes on
+      partial failure is therefore not actually verified by the contract tests.
+    suggestion: "Snapshot all four maps in WithinTx so rollback fidelity matches the real pgx tx."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-007
+    severity: info
+    category: tech-debt
+    type: question
+    file: internal/projectmanagement/pgstore.go
+    line: 176
+    title: "Completed-job witness (INV-001) is never persisted in this card"
+    description: |
+      scanProject always rehydrates completed=nil, and no persistence path calls
+      MarkIndexed/RemoveCompletedJob; so AC-086's revert cannot round-trip through
+      the DB yet. Acknowledged in code comment and card notes as deferred to the
+      ingestion-feedback card. Aggregate logic is property-tested. Out-of-scope.
+    suggestion: "Confirm the deferral is captured on the ingestion-feedback card."
+    confidence: high
+    source: model
+    root_cause: null
+    status: open

@@ -170,3 +170,16 @@ asserts ProjectCreated outbox row lands in the same tx.
 **Results**: `go build ./...` ✓, `go test ./...` ✓ (unit, no infra), `go vet ./...` ✓,
 `make archcheck` ✓ (no cross-context imports). AC-058's full LLM-blocking enforcement is
 CARD-011's job (CTX-003); stored policy + semantics covered here.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+ `-tags=integration`) + `go test` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — 2 important: repository_url host/scheme not pinned (SSRF for cloning context); no 401 contract test. → fix (host-pin + 401 test + 4 minors).
+- **Review 2/3 — 7.5** — cycle-1 resolved; 2 new important: parseGitHubURL accepted userinfo + raw URL stored/emitted (credentials could leak into DB + RepositoryConnected event); 503 encryption_unavailable undocumented/untested. → fix (canonical URL everywhere + reject userinfo + 503 doc/test).
+- **Review 3/3 — 9.0** — all resolved, crit 0, imp 0. Canonical https://github.com/{owner}/{repo} stored+emitted at all sites; raw input only feeds validation; cipher fail-closed before external call (proven by test).
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — 12 named tests green (AC-001..004, 005..007, 058..060, 086, 087; INV-001/002 property tests).
+- **Deferred minors (follow-up):** lower-case owner/repo in canonical URL (avoid case-drift across connects); add `Cipher.Available() bool` instead of an empty-seal probe; assert canonical-URL persistence against real SQL in the integration-test wave.
+- **Deferred (real card):** INV-001 completed-job witness round-trip (MarkIndexed/RemoveCompletedJob persistence) lands with CARD-004 ingestion feedback; AC-058 full LLM-call blocking is CARD-011.

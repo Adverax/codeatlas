@@ -42,6 +42,8 @@ func toError(err error) error {
 		return newErr("git_host_unavailable", "git host is unavailable", http.StatusServiceUnavailable)
 	case errors.Is(err, githost.ErrInvalidRepositoryURL):
 		return newErr("invalid_repository_url", "repository url is invalid", http.StatusUnprocessableEntity)
+	case errors.Is(err, repository.ErrCipherUnavailable):
+		return newErr("encryption_unavailable", "repository PAT encryption key is not configured", http.StatusServiceUnavailable)
 	case errors.Is(err, project.ErrRepositoryURLRequired), errors.Is(err, repository.ErrRepositoryURLRequired):
 		return newErr("repository_url_required", "repository_url must be set before ingestion", http.StatusUnprocessableEntity)
 	case errors.Is(err, config.ErrInvalidPolicyValue):

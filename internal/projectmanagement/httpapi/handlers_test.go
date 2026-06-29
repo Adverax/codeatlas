@@ -15,6 +15,7 @@ import (
 	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 	pm "github.com/adverax/codeatlas/internal/projectmanagement"
 	"github.com/adverax/codeatlas/internal/projectmanagement/config"
+	pmevents "github.com/adverax/codeatlas/internal/projectmanagement/events"
 	"github.com/adverax/codeatlas/internal/projectmanagement/githost"
 	"github.com/adverax/codeatlas/internal/projectmanagement/project"
 	"github.com/adverax/codeatlas/internal/projectmanagement/repository"
@@ -49,10 +50,25 @@ func (f *fakeRepo) WithinTx(ctx context.Context, fn func(ctx context.Context, tx
 		snapProjects[k] = v
 	}
 	snapEvents := append([]platformevents.Event(nil), f.events...)
+	snapPolicies := make(map[string]config.LLMDataPolicy, len(f.policies))
+	for k, v := range f.policies {
+		snapPolicies[k] = v
+	}
+	snapRules := make(map[string]config.ExclusionRules, len(f.rules))
+	for k, v := range f.rules {
+		snapRules[k] = v
+	}
+	snapConns := make(map[string]repository.Connection, len(f.conns))
+	for k, v := range f.conns {
+		snapConns[k] = v
+	}
 	tx := &fakeTx{r: f}
 	if err := fn(ctx, tx); err != nil {
 		f.projects = snapProjects
 		f.events = snapEvents
+		f.policies = snapPolicies
+		f.rules = snapRules
+		f.conns = snapConns
 		return err
 	}
 	return nil
@@ -137,6 +153,20 @@ func (h fakeHost) ValidateRepository(context.Context, string, string) (githost.R
 	return h.meta, h.err
 }
 
+// spyHost is a fakeHost that records whether ValidateRepository was called.
+// Use it to assert that the probe runs before (or instead of) the external
+// Git host call (e.g. the encryption_unavailable fail-closed path).
+type spyHost struct {
+	validateCalled bool
+	meta           githost.RepoMetadata
+	err            error
+}
+
+func (h *spyHost) ValidateRepository(_ context.Context, _, _ string) (githost.RepoMetadata, error) {
+	h.validateCalled = true
+	return h.meta, h.err
+}
+
 // --- test harness ---
 
 func testCipher(t *testing.T) repository.Cipher {
@@ -153,6 +183,16 @@ func testCipher(t *testing.T) repository.Cipher {
 func newServer(t *testing.T, repo pm.Repository, host githost.Provider) http.Handler {
 	t.Helper()
 	svc := pm.NewService(repo, host, testCipher(t), nil)
+	mux := http.NewServeMux()
+	Mount(mux, svc)
+	return mux
+}
+
+// newServerWithCipher is like newServer but allows injecting a specific Cipher.
+// Use it to test cipher-related paths such as encryption_unavailable (503).
+func newServerWithCipher(t *testing.T, repo pm.Repository, host githost.Provider, cipher repository.Cipher) http.Handler {
+	t.Helper()
+	svc := pm.NewService(repo, host, cipher, nil)
 	mux := http.NewServeMux()
 	Mount(mux, svc)
 	return mux
@@ -196,7 +236,7 @@ func viewer(projectID string) *auth.Principal {
 
 func TestCreateProject_ConnectsRepoAndStartsIngestion(t *testing.T) {
 	repo := newFakeRepo()
-	host := fakeHost{meta: githost.RepoMetadata{DefaultBranch: "main"}}
+	host := fakeHost{meta: githost.RepoMetadata{DefaultBranch: "main", CanonicalURL: "https://github.com/acme/repo"}}
 	h := newServer(t, repo, host)
 
 	// Create project (201).
@@ -388,8 +428,111 @@ func TestConnectRepository_DeniesCrossProject(t *testing.T) {
 	}
 }
 
+// Unauthenticated request (no principal in context) must return 401 unauthorized.
+func TestConnectRepository_UnauthenticatedReturns401(t *testing.T) {
+	repo := newFakeRepo()
+	seedProject(t, repo, "p-1")
+	h := newServer(t, repo, fakeHost{meta: githost.RepoMetadata{DefaultBranch: "main"}})
+
+	// p == nil: no auth.Principal placed in context.
+	rec := do(t, h, http.MethodPost, "/api/projects/p-1/repository", nil,
+		connectRepositoryRequest{RepositoryURL: "https://github.com/acme/repo", Token: "ghp"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (%s)", rec.Code, rec.Body.String())
+	}
+	if got := decodeErr(t, rec).Code; got != "unauthorized" {
+		t.Fatalf("code = %q, want unauthorized", got)
+	}
+	if repo.hasEvent("project.repository_connected") {
+		t.Fatalf("RepositoryConnected must not be emitted for unauthenticated request")
+	}
+}
+
 func seedProject(t *testing.T, repo *fakeRepo, id string) {
 	t.Helper()
 	p := project.Rehydrate(id, "Atlas", "org-1", "u-owner", "", project.StatusPending, nil, time.Time{}, time.Time{})
 	repo.projects[id] = p
+}
+
+// TestConnectRepository_StoresCanonicalURL verifies that the service persists and
+// emits the canonical URL returned by the Git host adapter, NOT the raw input
+// supplied by the caller (NFR-005, SEC-001). A trailing slash in the caller
+// input must be absent from the stored connection, the project aggregate, and
+// the RepositoryConnected event payload.
+func TestConnectRepository_StoresCanonicalURL(t *testing.T) {
+	repo := newFakeRepo()
+	seedProject(t, repo, "p-1")
+	// fakeHost returns the canonical form regardless of the raw URL it receives.
+	host := fakeHost{meta: githost.RepoMetadata{
+		DefaultBranch: "main",
+		CanonicalURL:  "https://github.com/acme/repo",
+	}}
+	h := newServer(t, repo, host)
+
+	// Send input URL with a trailing slash — caller-supplied raw value.
+	rec := do(t, h, http.MethodPost, "/api/projects/p-1/repository", member("p-1"),
+		connectRepositoryRequest{RepositoryURL: "https://github.com/acme/repo/", Token: "ghp"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (%s)", rec.Code, rec.Body.String())
+	}
+
+	const canonical = "https://github.com/acme/repo"
+
+	// Assert stored connection URL is canonical (no trailing slash, no credentials).
+	conn := repo.conns["p-1"]
+	if conn.RepositoryURL != canonical {
+		t.Fatalf("stored connection RepositoryURL = %q, want canonical %q", conn.RepositoryURL, canonical)
+	}
+
+	// Assert project aggregate URL is canonical.
+	p := repo.projects["p-1"]
+	if p.RepositoryURL != canonical {
+		t.Fatalf("project RepositoryURL = %q, want canonical %q", p.RepositoryURL, canonical)
+	}
+
+	// Assert the RepositoryConnected event payload URL is canonical.
+	for _, e := range repo.events {
+		if e.EventType != pmevents.TypeRepositoryConnected {
+			continue
+		}
+		var payload pmevents.RepositoryConnectedPayload
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("decode RepositoryConnected payload: %v", err)
+		}
+		if payload.RepositoryURL != canonical {
+			t.Fatalf("event payload RepositoryURL = %q, want canonical %q", payload.RepositoryURL, canonical)
+		}
+		return
+	}
+	t.Fatal("RepositoryConnected event not found in outbox")
+}
+
+// TestConnectRepository_EncryptionUnavailable_503_BeforeGitHostCall verifies the
+// fail-closed behaviour: when the PAT cipher is unavailable, ConnectRepository
+// must return 503 encryption_unavailable immediately, and must NOT call the
+// external Git host (so the PAT is never transmitted before we can encrypt it).
+func TestConnectRepository_EncryptionUnavailable_503_BeforeGitHostCall(t *testing.T) {
+	repo := newFakeRepo()
+	seedProject(t, repo, "p-1")
+
+	// spyHost whose ValidateRepository must NOT be called; the cipher probe must
+	// short-circuit the flow before any outbound network request.
+	spy := &spyHost{}
+	h := newServerWithCipher(t, repo, spy, repository.UnavailableCipher{})
+
+	rec := do(t, h, http.MethodPost, "/api/projects/p-1/repository", member("p-1"),
+		connectRepositoryRequest{RepositoryURL: "https://github.com/acme/repo", Token: "ghp"})
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (%s)", rec.Code, rec.Body.String())
+	}
+	if got := decodeErr(t, rec).Code; got != "encryption_unavailable" {
+		t.Fatalf("error code = %q, want encryption_unavailable", got)
+	}
+	if spy.validateCalled {
+		t.Fatal("ValidateRepository must NOT be called when the PAT cipher is unavailable")
+	}
+	if repo.hasEvent("project.repository_connected") {
+		t.Fatal("RepositoryConnected must not be emitted when encryption is unavailable")
+	}
 }

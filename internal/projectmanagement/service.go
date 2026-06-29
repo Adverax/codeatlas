@@ -15,6 +15,7 @@ package projectmanagement
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -105,17 +106,28 @@ type ConnectRepositoryInput struct {
 // publishes RepositoryConnected. Per ADR-0006 ingestion is NOT started
 // synchronously; CTX-002 starts it off the event (POL-001).
 func (s *Service) ConnectRepository(ctx context.Context, in ConnectRepositoryInput) error {
+	// Fail closed: if the PAT cipher is unavailable, return 503 encryption_unavailable
+	// BEFORE making the external GitHub call so the PAT is never sent over the wire
+	// when we cannot encrypt it at rest.
+	if _, probeErr := s.cipher.Encrypt([]byte{}); errors.Is(probeErr, repository.ErrCipherUnavailable) {
+		return toError(repository.ErrCipherUnavailable)
+	}
 	// ACL validation (EXT-001). Maps host 404 -> repository_not_found and
 	// timeout/5xx -> git_host_unavailable.
 	meta, err := s.host.ValidateRepository(ctx, in.RepositoryURL, in.Token)
 	if err != nil {
 		return toError(err)
 	}
+	// Use the canonical URL returned by the adapter (no userinfo, no query, no
+	// fragment, no path traversal) for everything that is persisted or emitted so
+	// the raw caller-supplied value can never leak credentials into the DB or the
+	// event stream (NFR-005, SEC-001).
+	canonicalURL := meta.CanonicalURL
 	branch := in.Branch
 	if branch == "" {
 		branch = meta.DefaultBranch
 	}
-	conn, err := repository.NewConnection(in.ProjectID, in.RepositoryURL, branch, in.Token, s.cipher)
+	conn, err := repository.NewConnection(in.ProjectID, canonicalURL, branch, in.Token, s.cipher)
 	if err != nil {
 		return toError(err)
 	}
@@ -125,7 +137,7 @@ func (s *Service) ConnectRepository(ctx context.Context, in ConnectRepositoryInp
 		if err != nil {
 			return err
 		}
-		if err := p.ConnectRepository(in.RepositoryURL); err != nil {
+		if err := p.ConnectRepository(canonicalURL); err != nil {
 			return toError(err)
 		}
 		if err := tx.UpdateProject(ctx, p); err != nil {
@@ -136,7 +148,7 @@ func (s *Service) ConnectRepository(ctx context.Context, in ConnectRepositoryInp
 		}
 		evt, err := pmevents.RepositoryConnected(pmevents.RepositoryConnectedPayload{
 			ProjectID:     in.ProjectID,
-			RepositoryURL: in.RepositoryURL,
+			RepositoryURL: canonicalURL,
 			Branch:        conn.Branch,
 			TokenRef:      conn.TokenRef(),
 			ConnectedAt:   conn.ConnectedAt,

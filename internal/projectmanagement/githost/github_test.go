@@ -22,6 +22,14 @@ func TestParseGitHubURL(t *testing.T) {
 		{"https://github.com/acme/repo/", "acme", "repo", false},
 		{"not a url", "", "", true},
 		{"https://github.com/acme", "", "", true},
+		// host-pinning: non-github.com hosts must be rejected (SSRF prevention).
+		{"https://internal.evil/acme/repo", "", "", true},
+		{"http://github.com/acme/repo", "", "", true},
+		{"ssh://github.com/acme/repo", "", "", true},
+		// userinfo (credentials in URL) must be rejected to prevent leaking them
+		// into the DB, event stream, or logs (NFR-005, SEC-001).
+		{"https://user:pass@github.com/acme/repo", "", "", true},
+		{"https://token@github.com/acme/repo", "", "", true},
 	}
 	for _, tt := range tests {
 		owner, repo, err := parseGitHubURL(tt.url)
@@ -91,6 +99,30 @@ func TestGitHub_ValidateRepository_Timeout(t *testing.T) {
 	_, err := g.ValidateRepository(context.Background(), "https://github.com/acme/repo", "ghp")
 	if !errors.Is(err, ErrGitHostUnavailable) {
 		t.Fatalf("err = %v, want ErrGitHostUnavailable", err)
+	}
+}
+
+// ValidateRepository must return a CanonicalURL with no userinfo, no trailing
+// slash, no query/fragment, regardless of the raw URL supplied by the caller.
+func TestGitHub_ValidateRepository_ReturnsCanonicalURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/repo" {
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"default_branch":"main","private":false,"language":""}`))
+	}))
+	defer srv.Close()
+
+	g := NewGitHub(WithBaseURL(srv.URL), WithMaxRetries(0))
+	// Input has a trailing slash — the canonical URL must strip it.
+	meta, err := g.ValidateRepository(context.Background(), "https://github.com/acme/repo/", "ghp")
+	if err != nil {
+		t.Fatalf("ValidateRepository: %v", err)
+	}
+	const want = "https://github.com/acme/repo"
+	if meta.CanonicalURL != want {
+		t.Fatalf("CanonicalURL = %q, want %q", meta.CanonicalURL, want)
 	}
 }
 

@@ -21,6 +21,11 @@ type RepoMetadata struct {
 	DefaultBranch string
 	Languages     []string
 	Private       bool
+	// CanonicalURL is the normalised repository URL as built by the adapter after
+	// parsing and validating the caller-supplied raw URL.  It is guaranteed to
+	// contain no userinfo, no query string, no fragment, and no path traversal.
+	// Callers must persist and emit this value instead of the raw input.
+	CanonicalURL string
 }
 
 // Provider is the GitHostProvider port (ADR-0001).

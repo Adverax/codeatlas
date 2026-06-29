@@ -74,13 +74,18 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '422':
           description: >
-            Repository not found / inaccessible (code repository_not_found, AC-002)
-            or repository_url required (code repository_url_required, AC-087).
+            Repository not found / inaccessible (code repository_not_found, AC-002),
+            repository_url required (code repository_url_required, AC-087),
+            or URL is not a valid GitHub HTTPS URL (code invalid_repository_url).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: Git host unavailable (code git_host_unavailable, AC-003).
+          description: >
+            Git host unavailable (code git_host_unavailable, AC-003), or PAT
+            encryption key not configured (code encryption_unavailable). The
+            encryption_unavailable case is a fail-closed probe that fires before
+            any outbound call to the Git host.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -89,7 +89,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		// CTX-001 Project Management endpoints (FR-001/FR-002/FR-020), mounted on
 		// the auth-gated /api/ subtree. The PAT cipher is built from the configured
 		// encryption key; when absent a null cipher disables repository connection
-		// (connect returns 500) while the other endpoints still operate.
+		// (connect returns 503 encryption_unavailable) while the other endpoints still operate.
 		var cipher pmrepo.Cipher = pmrepo.UnavailableCipher{}
 		if cfg.ProjectsEncryptionKey != "" {
 			c, cerr := pmrepo.NewAESGCMCipherFromHex(cfg.ProjectsEncryptionKey)
