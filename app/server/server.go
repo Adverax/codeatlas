@@ -1,0 +1,116 @@
+// Package server is the HTTP API entrypoint (`codeatlas serve`). This foundation
+// card only exposes liveness and readiness probes; feature endpoints are added
+// by later cards, OpenAPI-first. It owns its PostgreSQL pool and Redis client and
+// shuts both down gracefully.
+package server
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync/atomic"
+
+	"github.com/adverax/codeatlas/internal/platform/config"
+	"github.com/adverax/codeatlas/internal/platform/postgres"
+	"github.com/adverax/codeatlas/internal/platform/redisclient"
+)
+
+// Run starts the HTTP server and blocks until ctx is cancelled (e.g. SIGINT /
+// SIGTERM) or the listener fails. On cancellation it flips readiness to unhealthy
+// and drains in-flight requests within cfg.HTTP.ShutdownTimeout.
+func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	pool, err := postgres.Connect(ctx, cfg.DB)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	rdb, err := redisclient.Connect(ctx, cfg.Redis)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+
+	var ready atomic.Bool
+	ready.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeStatus(w, http.StatusOK, "ok")
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			writeStatus(w, http.StatusServiceUnavailable, "shutting_down")
+			return
+		}
+		if err := postgres.Healthcheck(r.Context(), pool, cfg.DB.QueryTimeout); err != nil {
+			logger.Warn("readiness: postgres unhealthy", slog.Any("error", err))
+			writeStatus(w, http.StatusServiceUnavailable, "db_unavailable")
+			return
+		}
+		if err := redisclient.Healthcheck(r.Context(), rdb, cfg.Redis.ReadTimeout); err != nil {
+			logger.Warn("readiness: redis unhealthy", slog.Any("error", err))
+			writeStatus(w, http.StatusServiceUnavailable, "redis_unavailable")
+			return
+		}
+		writeStatus(w, http.StatusOK, "ready")
+	})
+
+	srv := &http.Server{
+		Addr:              cfg.HTTP.Addr,
+		Handler:           recoverMiddleware(logger, mux),
+		ReadTimeout:       cfg.HTTP.ReadTimeout,
+		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
+		WriteTimeout:      cfg.HTTP.WriteTimeout,
+		IdleTimeout:       cfg.HTTP.IdleTimeout,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("http server listening", slog.String("addr", cfg.HTTP.Addr))
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		logger.Info("shutdown signal received; draining http server")
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		return nil
+	}
+}
+
+func writeStatus(w http.ResponseWriter, code int, status string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(`{"status":"` + status + `"}`))
+}
+
+// recoverMiddleware catches panics in any handler, logs them, and returns 500 so
+// a single bad request never crashes the process (forge:engineering-standards §3).
+func recoverMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.Error("panic recovered",
+					slog.Any("panic", rec),
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path))
+				writeStatus(w, http.StatusInternalServerError, "internal_error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}

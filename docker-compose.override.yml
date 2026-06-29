@@ -1,0 +1,46 @@
+# Application services for local dev (CON-004). Docker Compose auto-merges this
+# override with the harness-managed docker-compose.yml (postgres + redis), so the
+# managed block stays untouched while we add the codeatlas app, worker, and a
+# one-shot migrate job (ADR-0010: one binary, three subcommands).
+services:
+  migrate:
+    build: .
+    command: ["migrate", "up"]
+    environment:
+      CODEATLAS_DB_DSN: postgres://app:app@postgres:5432/codeatlas?sslmode=disable
+      CODEATLAS_REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build: .
+    command: ["serve"]
+    environment:
+      CODEATLAS_DB_DSN: postgres://app:app@postgres:5432/codeatlas?sslmode=disable
+      CODEATLAS_REDIS_URL: redis://redis:6379
+      CODEATLAS_HTTP_ADDR: ":8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      CODEATLAS_DB_DSN: postgres://app:app@postgres:5432/codeatlas?sslmode=disable
+      CODEATLAS_REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

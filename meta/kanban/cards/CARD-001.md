@@ -45,4 +45,20 @@ _No FR or NFR are directly gated on this card — it is a pure enabler. The foll
 
 ## Worktree notes
 
-—
+Implemented by golang-pro. No blockers.
+
+**Module & layout** — `go.mod` (module `github.com/adverax/codeatlas`, Go 1.25; deps: pgx/v5, go-redis/v9, yaml.v3, google/uuid for the integration test). Bounded-context skeleton under `internal/` with package `doc.go` stubs for all six contexts (`projectmanagement`, `ingestion`, `retrieval`, `agentmemory`, `evaluation`, `observability`), each documenting the NFR-007 no-cross-import rule. Shared infra under `internal/platform/`.
+
+**Config** (`internal/platform/config`) — env-first loader with optional YAML base (`CODEATLAS_CONFIG`); env always wins. Reads `CODEATLAS_DB_DSN` / `CODEATLAS_REDIS_URL` (matches Makefile/compose) plus tunables for HTTP/DB/Redis timeouts, pool sizes, relay poll interval/batch, worker pool size. `Validate()` rejects missing DSNs and any non-positive timeout/pool (resilience §3). Unit-tested (defaults, env override, YAML+env precedence, invalid duration, positive-constraint table).
+
+**Connections** — `internal/platform/postgres` (pgxpool with connect timeout + bounded Ping + `Healthcheck`) and `internal/platform/redisclient` (parsed URL + dial/read/write timeouts + pool size + `Healthcheck`).
+
+**Migrations** (`internal/platform/migrate`) — app-managed runner with `//go:embed migrations/*.sql`, `schema_migrations` tracking, per-migration transactions, `Up`/`Down`. Migrations: `0001_extensions` (pgvector, ADR-0013) and `0002_outbox`. Driven by `codeatlas migrate up|down`. Unit-tested parse/order; CLI up/down verified live.
+
+**Outbox + relay** (`internal/platform/events`, ADR-0011) — `Event` (event_id/version/correlation/causation), `Write(ctx, pgx.Tx, Event)` for dual-write-free atomic publication (`ON CONFLICT (event_id) DO NOTHING`), `Relay` polling `Store` with typed + `"*"` wildcard subscribers (CTX-006 fan-out), at-least-once (rows marked delivered, never deleted), per-aggregate ordering preserved on failure, ctx-cancel shutdown. `PgStore` is the pgx-backed `Store`. Relay logic fully unit-tested via in-memory fake store (delivery, wildcard, failure-retry, ordering, idempotency, cancel).
+
+**Entrypoints** — `cmd/codeatlas` dispatches `serve`/`worker`/`migrate` (help works without config). `app/server` serves `/healthz` (liveness) + `/readyz` (readiness pings DB+Redis, flips unhealthy on shutdown), panic-recovery middleware, full HTTP timeouts, graceful drain. `app/worker` runs the relay with `signal.NotifyContext` graceful shutdown. Both own and close their own pool/Redis.
+
+**Compose (CON-004)** — harness-managed `docker-compose.yml` (postgres/pgvector + redis) left untouched; added auto-merged `docker-compose.override.yml` with `app`/`worker`/`migrate` services + multi-stage `Dockerfile` + `.dockerignore`. `docker compose config` merge validated.
+
+**Verification** — `go build ./...`, `go vet ./...`, `go test ./...`, and `go test -race ./...` all green (unit suite needs no infra). Integration test (`test/integration`, build tag `integration`) ran green against a live pgvector container: migrate up → write event in tx → relay delivers → row marked delivered → second poll delivers 0 (idempotent). CLI `migrate up`/`down` round-trip verified live.
