@@ -101,6 +101,17 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		}()
 	}
 
+	// Crash-recovery janitor (ADR-0015, NFR-008): periodically sweep the shared
+	// processing structure for claims whose visibility deadline has lapsed and
+	// re-queue them, independent of which (possibly hard-crashed) worker made the
+	// claim. The interval is half the visibility window so an expired claim is
+	// reclaimed promptly without hammering Redis.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runJanitor(ctx, ingQueue, logger)
+	}()
+
 	logger.Info("worker started", slog.Int("ingestion_workers", cfg.WorkerPoolSize))
 	relayErr := relay.Run(ctx)
 
@@ -117,6 +128,31 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return nil
 	}
 	return relayErr
+}
+
+// runJanitor periodically reclaims lapsed in-flight claims until ctx is
+// cancelled (ADR-0015 visibility-timeout recovery). It is the single global sweep
+// that makes crash recovery independent of any ephemeral worker id.
+func runJanitor(ctx context.Context, q *queue.RedisQueue, logger *slog.Logger) {
+	interval := q.Visibility() / 2
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := q.ReclaimExpired(context.WithoutCancel(ctx), time.Now())
+			if err != nil {
+				logger.Warn("janitor reclaim failed", slog.Any("error", err))
+			} else if n > 0 {
+				logger.Info("janitor reclaimed lapsed jobs", slog.Int("count", n))
+			}
+		}
+	}
 }
 
 // buildOrchestrator assembles the ingestion pipeline collaborators. The

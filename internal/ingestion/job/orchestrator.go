@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -106,6 +107,11 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		return err
 	}
 	if err := o.store.StartJob(ctx, j, started); err != nil {
+		// A lost claim (another worker advanced the job) aborts silently: no
+		// retry, no further events. The DB row is the single-writer authority.
+		if errors.Is(err, ErrLostClaim) {
+			return nil
+		}
 		return fmt.Errorf("orchestrator: persist start: %w", err)
 	}
 	o.observer.IngestionJobStarted(ctx, j.ProjectID(), j.ID())
@@ -123,6 +129,9 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 	// 4. Emit FileSkipped for each excluded/binary/empty/generated file.
 	for _, s := range res.Skipped {
 		if err := o.recordSkip(ctx, j, builder, s.Path, s.Reason); err != nil {
+			if errors.Is(err, ErrLostClaim) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -135,6 +144,9 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		if err := o.processFile(ctx, j, builder, c); err != nil {
 			// Only infrastructure/persistence errors propagate (retryable); a
 			// file's own parse/embed/secret outcome is recorded, never returned.
+			if errors.Is(err, ErrLostClaim) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -372,6 +384,9 @@ func (o *Orchestrator) complete(ctx context.Context, j *IngestionJob, b *ingeven
 		return err
 	}
 	if err := o.store.CompleteJob(ctx, j, completion); err != nil {
+		if errors.Is(err, ErrLostClaim) {
+			return nil // another worker already terminated this job
+		}
 		return fmt.Errorf("orchestrator: persist completion: %w", err)
 	}
 
@@ -396,11 +411,27 @@ func (o *Orchestrator) complete(ctx context.Context, j *IngestionJob, b *ingeven
 // hardFail terminates a job that could not run at all (e.g. clone failed). The
 // failure is durable so the queue does not retry forever; AC-045 (all files
 // fail) is handled by the per-file path + Complete → partially_failed instead.
+// It emits a terminal IngestionJobFailed event (ADR-0016) in the SAME transaction
+// as the state change so a hard failure never leaves a subscriber (project
+// status) hanging "running".
 func (o *Orchestrator) hardFail(ctx context.Context, j *IngestionJob, cause error) error {
 	if ferr := j.Fail(o.now()); ferr != nil {
 		return fmt.Errorf("orchestrator: fail job: %w (cause: %v)", ferr, cause)
 	}
-	if perr := o.store.FailJob(ctx, j); perr != nil {
+	failed, berr := ingevents.NewBuilder(j.ID(), j.TriggerEventID()).JobFailed(ingevents.JobFailedPayload{
+		JobID:         j.ID(),
+		ProjectID:     j.ProjectID(),
+		TriggerReason: string(j.TriggerReason()),
+		ErrorMessage:  cause.Error(),
+		FailedAt:      j.CompletedAt(),
+	})
+	if berr != nil {
+		return fmt.Errorf("orchestrator: build job-failed event: %w (cause: %v)", berr, cause)
+	}
+	if perr := o.store.FailJob(ctx, j, failed); perr != nil {
+		if errors.Is(perr, ErrLostClaim) {
+			return nil // another worker already terminated this job
+		}
 		return fmt.Errorf("orchestrator: persist failure: %w (cause: %v)", perr, cause)
 	}
 	o.observer.FileFailed(ctx, j.ProjectID(), "", cause.Error())

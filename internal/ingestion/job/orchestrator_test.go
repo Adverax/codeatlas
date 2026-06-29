@@ -9,8 +9,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/adverax/codeatlas/internal/ingestion/clone"
 	ingevents "github.com/adverax/codeatlas/internal/ingestion/events"
 	"github.com/adverax/codeatlas/internal/ingestion/job"
+	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 )
 
 // TestIngestion_CompletedJobHasSnapshotID covers AC-088: a fully-indexed job
@@ -35,6 +37,109 @@ func TestIngestion_CompletedJobHasSnapshotID(t *testing.T) {
 	}
 	if len(store.snapshots) != 1 {
 		t.Errorf("persisted snapshots = %d, want 1", len(store.snapshots))
+	}
+}
+
+// TestIngestion_HardFailEmitsJobFailedEvent: a clone failure (a hard failure
+// before any file is processed) must emit a terminal IngestionJobFailed event in
+// the same unit of work as the failed transition (ADR-0016) so a subscriber
+// (project status) is never left hanging "running".
+func TestIngestion_HardFailEmitsJobFailedEvent(t *testing.T) {
+	store := newMemStore()
+	id := seedJob(store, "job-1", "p1", "trig-1")
+	cloner := &fakeCloner{err: fmt.Errorf("clone: repository unreachable")}
+	orch := newOrchestrator(store, cloner, job.NopIndexer{})
+
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run: %v", err) // a hard failure is terminal, not a retryable error
+	}
+
+	failed := store.eventsOfType(ingevents.TypeIngestionJobFailed)
+	if len(failed) != 1 {
+		t.Fatalf("IngestionJobFailed events = %d, want 1", len(failed))
+	}
+	var p ingevents.JobFailedPayload
+	mustUnmarshal(t, failed[0].Payload, &p)
+	if p.JobID != "job-1" || p.ProjectID != "p1" || p.ErrorMessage == "" {
+		t.Errorf("JobFailed payload = %+v, want job-1/p1 with error set", p)
+	}
+	// No JobStarted/Completed events: the job never ran.
+	if got := len(store.eventsOfType(ingevents.TypeIngestionJobStarted)); got != 0 {
+		t.Errorf("JobStarted events = %d, want 0 (clone failed before start)", got)
+	}
+}
+
+// lostClaimStore wraps memStore and forces a chosen state-transition to report a
+// lost claim (the DB optimistic guard affecting zero rows), simulating a
+// lapsed-claim takeover by another worker.
+type lostClaimStore struct {
+	*memStore
+	failStart    bool
+	failComplete bool
+}
+
+func (l *lostClaimStore) StartJob(ctx context.Context, j *job.IngestionJob, e platformevents.Event) error {
+	if l.failStart {
+		return job.ErrLostClaim
+	}
+	return l.memStore.StartJob(ctx, j, e)
+}
+
+func (l *lostClaimStore) CompleteJob(ctx context.Context, j *job.IngestionJob, e platformevents.Event) error {
+	if l.failComplete {
+		return job.ErrLostClaim
+	}
+	return l.memStore.CompleteJob(ctx, j, e)
+}
+
+func newOrchestratorWithStore(store job.Store, mem *memStore, cloner clone.Cloner, indexer job.Indexer) *job.Orchestrator {
+	return job.NewOrchestrator(job.Deps{
+		Store:       store,
+		Cloner:      cloner,
+		Credentials: staticCreds{},
+		Exclusions:  mem,
+		Connections: mem,
+		Indexer:     indexer,
+		Snapshots:   mem,
+		Observer:    nopObserver{},
+	})
+}
+
+// TestIngestion_LostClaimOnStartAbortsSilently: when StartJob reports ErrLostClaim
+// (another worker advanced the job after a lapsed-claim re-queue), the
+// orchestrator aborts WITHOUT error and WITHOUT emitting any event — the DB row is
+// the single-writer authority, so this worker never double-writes a job's event
+// series.
+func TestIngestion_LostClaimOnStartAbortsSilently(t *testing.T) {
+	mem := newMemStore()
+	id := seedJob(mem, "job-1", "p1", "trig-1")
+	store := &lostClaimStore{memStore: mem, failStart: true}
+	cloner := &fakeCloner{files: map[string]string{"main.go": "package main\n"}}
+	orch := newOrchestratorWithStore(store, mem, cloner, job.NopIndexer{})
+
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run = %v, want nil (lost claim aborts silently, no retry)", err)
+	}
+	if got := len(mem.allEvents()); got != 0 {
+		t.Errorf("emitted %d events after lost claim, want 0", got)
+	}
+}
+
+// TestIngestion_LostClaimOnCompleteAbortsSilently: a worker that loses the claim at
+// the terminal CompleteJob step (another worker already terminated the job) must
+// not emit a duplicate completion event.
+func TestIngestion_LostClaimOnCompleteAbortsSilently(t *testing.T) {
+	mem := newMemStore()
+	id := seedJob(mem, "job-1", "p1", "trig-1")
+	store := &lostClaimStore{memStore: mem, failComplete: true}
+	cloner := &fakeCloner{files: map[string]string{"main.go": "package main\n"}}
+	orch := newOrchestratorWithStore(store, mem, cloner, job.NopIndexer{})
+
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run = %v, want nil (lost claim at completion aborts silently)", err)
+	}
+	if got := len(mem.eventsOfType(ingevents.TypeIngestionJobCompleted)); got != 0 {
+		t.Errorf("JobCompleted events = %d, want 0 (claim lost at completion)", got)
 	}
 }
 

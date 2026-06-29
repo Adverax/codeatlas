@@ -1,0 +1,176 @@
+version: 1
+generated_at: "2026-06-29T14:26:50Z"
+target: "CARD-004 cycle 2 — branch card/004-ingestion-core (internal/ingestion/**, internal/platform/credentials/**, app/worker/worker.go, migrations/0004_ingestion.*)"
+overall_score: 7.0
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/ingestion/queue/queue.go
+    - internal/ingestion/job/orchestrator.go
+    - internal/ingestion/job/worker.go
+    - internal/ingestion/job/job.go
+    - internal/ingestion/job/consumer.go
+    - internal/ingestion/job/ports.go
+    - internal/ingestion/job/nopindexer.go
+    - internal/ingestion/jobpg/pgstore.go
+    - internal/ingestion/clone/clone.go
+    - internal/ingestion/detect/detect.go
+    - internal/ingestion/secret/secret.go
+    - internal/ingestion/events/events.go
+    - internal/platform/credentials/credentials.go
+    - internal/platform/credentials/aesgcm.go
+    - internal/platform/migrate/migrations/0004_ingestion.up.sql
+    - internal/platform/migrate/migrations/0004_ingestion.down.sql
+    - app/worker/worker.go
+  not_reached:
+    - internal/platform/events (relay/outbox Write internals — assumed unchanged)
+  confidence: high
+metrics:
+  diff: { files: 31, added: 4529, removed: 14 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/queue/queue.go", "internal/ingestion/job/orchestrator.go"]
+  cochange_missing: []
+
+root_causes:
+  - id: RC-1
+    title: "Crash-recovery re-entry path lacks the dedup/fencing the happy path has"
+    finding_ids: [F-001, F-004]
+
+findings:
+  - id: F-001
+    severity: high
+    category: tech-debt
+    type: bug
+    file: internal/ingestion/jobpg/pgstore.go
+    line: 117
+    title: "Duplicate IngestionJobStarted event on crash-recovery re-entry"
+    description: |
+      StartJob guards on `status IN ('pending','running')` to tolerate a re-entering
+      worker after a janitor reclaim. But it unconditionally writes the JobStarted
+      event whenever the UPDATE matches. A reclaimed job is status='running', so the
+      new owner re-runs orchestrator.Run -> j.Start() (idempotent no-op on running) ->
+      StartJob matches the 'running' row and emits a SECOND ingestion.job_started
+      event (new random EventID, so no outbox dedup) plus a second
+      observer.IngestionJobStarted metric increment. Every per-file event is deduped
+      by UNIQUE(job_id,file_path)+ON CONFLICT and the terminal events by the
+      status='running' single-writer gate, but JobStarted has NO such backstop — it is
+      the one lifecycle event that leaks duplicates on the primary recovery path,
+      contradicting the "single-writer ordered series" invariant the ordering design
+      rests on. Also: on re-entry j.Start() early-returns before updating commitHash,
+      so the event payload carries the new clone's commit while the DB row keeps the
+      old commit_hash.
+    suggestion: |
+      Only emit JobStarted when the transition actually moved pending->running. E.g.
+      guard the UPDATE on status='pending' for the event-emitting path, or pass a flag
+      from j.Start() indicating a real transition occurred and skip the event (and the
+      observer increment) on a running re-entry. Add a test that re-runs Run() against
+      a rehydrated 'running' job and asserts exactly one job_started event.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-002
+    severity: medium
+    category: compliance
+    type: risk
+    file: internal/ingestion/clone/clone.go
+    line: 152
+    title: "PAT exposed in process argv via git -c http.extraHeader"
+    description: |
+      The fix correctly moved the token off disk (no URL token, no .git/config
+      persistence). But the base64 Authorization header is passed as a git
+      command-line argument (`-c http.extraHeader=AUTHORIZATION: basic <b64(token)>`).
+      On Linux /proc/<pid>/cmdline is world-readable by default, and `ps auxww` shows
+      it, so the (trivially base64-decodable) PAT is visible to any local process for
+      the clone's duration. This is a narrower but still real NFR-005 leak vector on a
+      multi-tenant host.
+    suggestion: |
+      Pass the config out of argv: set GIT_CONFIG_COUNT=1 / GIT_CONFIG_KEY_0=
+      http.extraHeader / GIT_CONFIG_VALUE_0=... in cmd.Env (env is mode-0400 per-pid,
+      not world-readable like cmdline), or feed credentials via a credential helper on
+      stdin. Keep the redact() logic.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: app/worker/worker.go
+    line: 148
+    title: "Unbounded queue ops on shutdown can hang graceful drain"
+    description: |
+      The janitor's ReclaimExpired (worker.go:148) and the worker's Ack/Nack
+      (worker.go:89,94) use context.WithoutCancel(ctx), which strips BOTH cancellation
+      and any deadline. If Redis is unresponsive during shutdown these block forever,
+      so wg.Wait() (worker.go:119) never returns and the process cannot drain/exit.
+      Engineering-standards require a bounded timeout at every I/O boundary.
+    suggestion: |
+      Wrap the WithoutCancel context in a context.WithTimeout (e.g. 5s) for the
+      ack/nack/reclaim calls so shutdown is bounded even when Redis hangs.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/queue/queue.go
+    line: 191
+    title: "Ack/Nack/Heartbeat lack an owner fence token"
+    description: |
+      Ack, Nack and Heartbeat operate on JobID only, with no owner check. After a
+      janitor reclaim + re-claim by worker B, worker A's later Ack ZREMs B's processing
+      entry / owner, and A's Heartbeat (ZAddXX) extends B's deadline. Correctness is
+      preserved by the DB single-writer guards (every nil return from Run() implies the
+      DB row is terminal, so an Ack only clobbers an already-terminal job's tracking;
+      Nack re-pushes to pending so it is re-claimable), but the cross-claim clobber
+      causes redundant processing, double work and confusing liveness during recovery.
+    suggestion: |
+      Carry the owner (or a monotonic claim fence) in Claim and make
+      Ack/Nack/Heartbeat conditional on it (Lua: only act if owners[id]==worker), so a
+      stale worker can no longer mutate another worker's claim.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-005
+    severity: low
+    category: ops
+    type: gap
+    file: internal/ingestion/job/orchestrator.go
+    line: 437
+    title: "Hard-fail reuses FileFailed observer with empty path; no job-failed metric"
+    description: |
+      hardFail emits o.observer.FileFailed(ctx, projectID, "", cause) — a per-file
+      metric used for a job-level hard failure (empty path). The Observer interface has
+      no IngestionJobFailed counter, so hard failures are not distinctly observable
+      (AC-045 wants error details in metrics).
+    suggestion: |
+      Add an IngestionJobFailed method to Observer and emit it from hardFail.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-006
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/queue/queue.go
+    line: 223
+    title: "ReclaimExpired ZRANGEBYSCORE has no LIMIT"
+    description: |
+      The janitor lists every expired id in one ZRANGEBYSCORE and runs a Lua reclaim
+      per id. A large backlog of expired claims is swept in a single unbounded
+      iteration each tick.
+    suggestion: |
+      Add a LIMIT/batch to ZRangeByScore and reclaim in bounded chunks.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open

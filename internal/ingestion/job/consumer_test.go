@@ -74,6 +74,51 @@ func TestConsumer_IdempotentConsumption(t *testing.T) {
 	}
 }
 
+// TestConsumer_ConcurrentDuplicateDeliveriesStartOneJob: two simultaneous
+// deliveries of the SAME trigger event (at-least-once redelivery racing across
+// two relay workers) must start exactly ONE job. This exercises the
+// ErrDuplicateTrigger conflict-handling path under concurrency: CreateJob is
+// serialized by the store's trigger uniqueness guard (the in-memory fake mirrors
+// the DB's `trigger_event_id UNIQUE` / ON CONFLICT DO NOTHING, which is exercised
+// end-to-end against the real database in
+// jobpg.TestIntegration_CreateJob_IdempotentAndStartOutboxSameTx). The loser of
+// the race sees ErrDuplicateTrigger, treats it as success, and still ensures the
+// job is enqueued (idempotent enqueue) — so the queue holds exactly one id.
+func TestConsumer_ConcurrentDuplicateDeliveriesStartOneJob(t *testing.T) {
+	store := newMemStore()
+	q := newFakeQueue()
+	c := job.NewConsumer(store, q, store, nil, nil)
+
+	e := repoConnectedEvent(t, "evt-concurrent", "p-race")
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // line them up so the deliveries genuinely race
+			errs[i] = c.HandleRepositoryConnected(context.Background(), e)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("delivery %d errored: %v", i, err)
+		}
+	}
+	if got := len(store.jobs); got != 1 {
+		t.Errorf("jobs created = %d, want 1 (idempotent under concurrency)", got)
+	}
+	if got := q.count(); got != 1 {
+		t.Errorf("enqueued ids = %d, want 1", got)
+	}
+}
+
 // TestIngestion_Returns202ImmediatelyForLargeRepo covers AC-043: consumption is
 // asynchronous — handling the trigger creates+enqueues a job and returns at once
 // WITHOUT running the (potentially long) pipeline. The pipeline runs later on a

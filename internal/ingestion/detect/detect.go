@@ -45,6 +45,18 @@ func DefaultExclusions() []string {
 	}
 }
 
+// coreExclusions is the HARD, non-overridable exclusion set always unioned with
+// project rules: project rules (including a "!" re-include) can never drop these.
+// .git/ must never be walked — it carries git internals and is never source to
+// index — so a project rule set that omits it (or tries "!.git/") cannot expose
+// it. Binary/.env/certificate content is guarded independently and always-on by
+// IsBinary detection and the secret scanner's path/content gate (which run on
+// candidates regardless of project rules), so those are intentionally NOT listed
+// here: excluding them at the walk would suppress the SecretDetected signal.
+func coreExclusions() []string {
+	return []string{".git/"}
+}
+
 // Candidate is a file selected for ProcessFile.
 type Candidate struct {
 	// Path is the repository-relative slash path.
@@ -73,15 +85,18 @@ type Result struct {
 // Detector walks a tree applying exclusion rules and binary/empty/generated
 // detection. It is safe for concurrent use.
 type Detector struct {
+	core  []string
 	rules []string
 }
 
-// New builds a Detector. When rules is empty, DefaultExclusions are used.
+// New builds a Detector. When rules is empty, DefaultExclusions are used. The
+// hard coreExclusions are ALWAYS unioned and applied first, so a project rule set
+// (even one with a "!" re-include) can never drop a core path such as .git/.
 func New(rules []string) *Detector {
 	if len(rules) == 0 {
 		rules = DefaultExclusions()
 	}
-	return &Detector{rules: rules}
+	return &Detector{core: coreExclusions(), rules: rules}
 }
 
 // Walk traverses root and classifies every regular file. Directory exclusions
@@ -164,10 +179,17 @@ func (d *Detector) Walk(root string) (Result, error) {
 // Exposed for unit testing the rule semantics in isolation.
 func (d *Detector) Excluded(rel string) bool { return d.excluded(rel) }
 
-// excluded applies the ordered rules with "!" re-include and last-match-wins.
+// excluded applies the hard core exclusions first (non-overridable), then the
+// ordered project rules with "!" re-include and last-match-wins.
 func (d *Detector) excluded(file string) bool {
 	file = strings.TrimPrefix(file, "/")
 	trimmed := strings.TrimSuffix(file, "/")
+	// Core exclusions cannot be re-included by project rules.
+	for _, pat := range d.core {
+		if matchPattern(pat, trimmed) {
+			return true
+		}
+	}
 	excluded := false
 	for _, raw := range d.rules {
 		neg := strings.HasPrefix(raw, "!")

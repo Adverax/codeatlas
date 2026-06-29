@@ -11,13 +11,14 @@ import (
 
 // ClaimQueue is the worker's view of the competing-consumer queue (COMP-008): it
 // claims one job at a time, heartbeats to retain the claim, and acks/nacks on
-// completion. The Redis adapter satisfies it.
+// completion. The Redis adapter satisfies it. Crash recovery is NOT a worker
+// concern: a separate janitor (app/worker) sweeps the shared processing structure
+// for lapsed claims independent of any worker id (ADR-0015 visibility timeout).
 type ClaimQueue interface {
 	Claim(ctx context.Context, worker string) (queue.Claim, error)
 	Heartbeat(ctx context.Context, c queue.Claim) error
 	Ack(ctx context.Context, c queue.Claim) error
 	Nack(ctx context.Context, c queue.Claim) error
-	Recover(ctx context.Context, worker string) (int, error)
 }
 
 // Worker is a stateless ingestion worker replica. It claims jobs from the queue
@@ -46,17 +47,11 @@ func NewWorker(id string, q ClaimQueue, orch *Orchestrator, heartbeat time.Durat
 }
 
 // Run claims and processes jobs until ctx is cancelled, returning ctx.Err() on
-// shutdown. On startup it recovers any jobs stranded by a previous crash of this
-// replica id. A claim/processing error is logged and the loop continues (the
-// queue redelivers via visibility timeout) — a single bad job never kills the
-// worker.
+// shutdown. Crash recovery is handled by the janitor (app/worker), not here: a
+// hard-crashed worker's in-flight jobs are reclaimed once their visibility
+// deadline lapses, independent of this replica's id. A claim/processing error is
+// logged and the loop continues — a single bad job never kills the worker.
 func (w *Worker) Run(ctx context.Context) error {
-	if n, err := w.queue.Recover(ctx, w.id); err != nil {
-		w.logger.Warn("queue recovery failed", slog.Any("error", err))
-	} else if n > 0 {
-		w.logger.Info("recovered stranded jobs", slog.Int("count", n))
-	}
-
 	w.logger.Info("ingestion worker started", slog.String("worker_id", w.id))
 	for {
 		if ctx.Err() != nil {

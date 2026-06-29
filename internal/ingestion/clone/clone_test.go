@@ -2,34 +2,36 @@ package clone
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 )
 
-// TestInjectToken_HTTPSOnly: a token is embedded as userinfo on https; plaintext
-// http is rejected so a credential never travels unencrypted.
-func TestInjectToken_HTTPSOnly(t *testing.T) {
-	got, err := injectToken("https://github.com/acme/repo.git", "ghp_tok")
-	if err != nil {
-		t.Fatalf("injectToken: %v", err)
+// TestValidateRepoURL_HTTPSOnly: plaintext http is rejected so a credential
+// (carried out of band in the AUTHORIZATION header) never travels unencrypted.
+func TestValidateRepoURL_HTTPSOnly(t *testing.T) {
+	if err := validateRepoURL("https://github.com/acme/repo.git"); err != nil {
+		t.Errorf("https url rejected: %v", err)
 	}
-	if !strings.Contains(got, "x-access-token:ghp_tok@") {
-		t.Errorf("token not injected: %q", got)
-	}
-
-	if _, err := injectToken("http://github.com/acme/repo.git", "ghp_tok"); err == nil {
+	if err := validateRepoURL("http://github.com/acme/repo.git"); err == nil {
 		t.Error("expected http scheme to be rejected")
 	}
 }
 
-// TestRedact_StripsToken: an error mentioning the token-bearing URL is redacted.
-func TestRedact_StripsToken(t *testing.T) {
-	cloneURL, _ := injectToken("https://github.com/acme/repo.git", "supersecret")
-	err := redact(errors.New("fatal: could not read from "+cloneURL), cloneURL)
-	if strings.Contains(err.Error(), "supersecret") {
-		t.Errorf("redact leaked token: %v", err)
+// TestRedact_StripsTokenAndAuthHeader: an error must leak neither the bare token
+// nor its base64 AUTHORIZATION-header form (a re-encoded git echo of the -c
+// value).
+func TestRedact_StripsTokenAndAuthHeader(t *testing.T) {
+	const tok = "supersecret"
+	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	err := redact(errors.New("fatal: rejected http.extraHeader=AUTHORIZATION: basic "+auth+" tok="+tok), tok)
+	if strings.Contains(err.Error(), tok) {
+		t.Errorf("redact leaked bare token: %v", err)
+	}
+	if strings.Contains(err.Error(), auth) {
+		t.Errorf("redact leaked base64 auth header: %v", err)
 	}
 }
 

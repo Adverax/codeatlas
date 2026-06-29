@@ -14,6 +14,7 @@ import (
 	ingevents "github.com/adverax/codeatlas/internal/ingestion/events"
 	"github.com/adverax/codeatlas/internal/ingestion/job"
 	"github.com/adverax/codeatlas/internal/ingestion/jobpg"
+	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 	"github.com/adverax/codeatlas/internal/platform/migrate"
 )
 
@@ -85,6 +86,136 @@ func TestIntegration_CreateJob_IdempotentAndStartOutboxSameTx(t *testing.T) {
 	}
 	if outboxCount != 1 {
 		t.Errorf("outbox JobStarted rows = %d, want 1", outboxCount)
+	}
+}
+
+// TestIntegration_StateGuardsRejectLostClaim verifies the DB single-writer
+// backstop (fix #4): once a job is terminal, a stale worker's StartJob/CompleteJob
+// /FailJob affect zero rows and return job.ErrLostClaim (no event written), so a
+// lapsed-claim re-queue can never produce a duplicate event series.
+func TestIntegration_StateGuardsRejectLostClaim(t *testing.T) {
+	pool, ctx := connectDB(t)
+	store := jobpg.New(pool)
+
+	projectID := uuid.NewString()
+	triggerID := uuid.NewString()
+	jobID := uuid.NewString()
+	j, err := job.New(job.NewParams{
+		ID: jobID, ProjectID: projectID, TriggerEventID: triggerID,
+		TriggerReason: job.TriggerRepositoryConnected, RepositoryURL: "https://example.com/r.git",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := store.CreateJob(ctx, &j); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// Worker A runs the job to completion.
+	if err := j.Start("commitsha", time.Now()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	b := ingevents.NewBuilder(j.ID(), triggerID)
+	started, _ := b.JobStarted(ingevents.JobStartedPayload{JobID: j.ID(), ProjectID: projectID})
+	if err := store.StartJob(ctx, &j, started); err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	snapID, err := store.CreateSnapshot(ctx, projectID, jobID, "commitsha")
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if _, err := j.Complete(snapID, time.Now()); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	completed, _ := b.JobCompleted(ingevents.JobCompletedPayload{JobID: j.ID(), ProjectID: projectID, SnapshotID: snapID})
+	if err := store.CompleteJob(ctx, &j, completed); err != nil {
+		t.Fatalf("CompleteJob: %v", err)
+	}
+
+	// Worker B (a lapsed-claim takeover) now tries to drive the SAME, already
+	// terminal job. Every transition must report ErrLostClaim and write no event.
+	failed, _ := b.JobFailed(ingevents.JobFailedPayload{JobID: j.ID(), ProjectID: projectID, ErrorMessage: "stale"})
+	if err := store.FailJob(ctx, &j, failed); err != job.ErrLostClaim {
+		t.Errorf("stale FailJob err = %v, want ErrLostClaim", err)
+	}
+	dupCompleted, _ := b.JobCompleted(ingevents.JobCompletedPayload{JobID: j.ID(), ProjectID: projectID, SnapshotID: snapID})
+	if err := store.CompleteJob(ctx, &j, dupCompleted); err != job.ErrLostClaim {
+		t.Errorf("stale CompleteJob err = %v, want ErrLostClaim", err)
+	}
+
+	// Exactly one completion event in the outbox; no duplicate / job_failed series.
+	var completedCount, failedCount int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM outbox_events WHERE aggregate_id=$1 AND event_type=$2`,
+		j.ID(), ingevents.TypeIngestionJobCompleted).Scan(&completedCount); err != nil {
+		t.Fatalf("query completed: %v", err)
+	}
+	if completedCount != 1 {
+		t.Errorf("JobCompleted outbox rows = %d, want 1 (single writer)", completedCount)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM outbox_events WHERE aggregate_id=$1 AND event_type=$2`,
+		j.ID(), ingevents.TypeIngestionJobFailed).Scan(&failedCount); err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+	if failedCount != 0 {
+		t.Errorf("JobFailed outbox rows = %d, want 0 (job already completed)", failedCount)
+	}
+}
+
+// TestIntegration_SaveOutcomeUniquePerFile verifies the (job_id, file_path) UNIQUE
+// backstop + ON CONFLICT DO NOTHING: re-processing the same file records exactly
+// one outcome row and does not re-emit its event.
+func TestIntegration_SaveOutcomeUniquePerFile(t *testing.T) {
+	pool, ctx := connectDB(t)
+	store := jobpg.New(pool)
+
+	projectID := uuid.NewString()
+	triggerID := uuid.NewString()
+	jobID := uuid.NewString()
+	j, err := job.New(job.NewParams{
+		ID: jobID, ProjectID: projectID, TriggerEventID: triggerID,
+		TriggerReason: job.TriggerRepositoryConnected, RepositoryURL: "https://example.com/r.git",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := store.CreateJob(ctx, &j); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	if err := j.Start("commitsha", time.Now()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	b := ingevents.NewBuilder(j.ID(), triggerID)
+	started, _ := b.JobStarted(ingevents.JobStartedPayload{JobID: j.ID(), ProjectID: projectID})
+	if err := store.StartJob(ctx, &j, started); err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+
+	outcome := job.FileOutcome{Path: "main.go", Outcome: job.OutcomeIndexed, Language: "go", ChunkCount: 1, ContentHash: "h1", RecordedAt: time.Now()}
+	evt, _ := b.FileIndexed(ingevents.FileIndexedPayload{JobID: j.ID(), FilePath: "main.go"})
+	for i := 0; i < 2; i++ {
+		if err := store.SaveOutcome(ctx, j.ID(), outcome, []platformevents.Event{evt}); err != nil {
+			t.Fatalf("SaveOutcome #%d: %v", i, err)
+		}
+	}
+
+	var rows, events int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM ingestion_file_outcomes WHERE job_id=$1 AND file_path='main.go'`,
+		j.ID()).Scan(&rows); err != nil {
+		t.Fatalf("query outcomes: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("outcome rows = %d, want 1 (UNIQUE job_id,file_path)", rows)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM outbox_events WHERE aggregate_id=$1 AND event_type=$2`,
+		j.ID(), ingevents.TypeFileIndexed).Scan(&events); err != nil {
+		t.Fatalf("query events: %v", err)
+	}
+	if events != 1 {
+		t.Errorf("FileIndexed outbox rows = %d, want 1 (no re-emit on conflict)", events)
 	}
 }
 

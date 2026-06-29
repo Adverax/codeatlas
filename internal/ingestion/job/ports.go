@@ -25,10 +25,15 @@ type Store interface {
 	// SaveOutcome persists one file outcome row and its events atomically.
 	SaveOutcome(ctx context.Context, jobID string, o FileOutcome, evts []platformevents.Event) error
 	// CompleteJob persists the terminal transition and the completion event
-	// (EVT-011 or EVT-012) atomically.
+	// (EVT-011 or EVT-012) atomically. The state UPDATE is guarded on the expected
+	// status; a zero-row result means a lapsed claim was taken over by another
+	// worker and CompleteJob returns ErrLostClaim (no event written).
 	CompleteJob(ctx context.Context, j *IngestionJob, completion platformevents.Event) error
-	// FailJob persists a hard-failed terminal transition (no snapshot; AC-045).
-	FailJob(ctx context.Context, j *IngestionJob) error
+	// FailJob persists a hard-failed terminal transition (no snapshot; AC-045) and
+	// writes the IngestionJobFailed event in the SAME transaction (ADR-0016) so a
+	// hard failure always yields a terminal event. The state UPDATE is guarded on
+	// the expected status; a zero-row result returns ErrLostClaim (no event).
+	FailJob(ctx context.Context, j *IngestionJob, failed platformevents.Event) error
 }
 
 // Connection carries the secret-free repository coordinates the orchestrator

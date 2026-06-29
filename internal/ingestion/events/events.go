@@ -32,6 +32,7 @@ const (
 	TypeSecretDetected              = "ingestion.secret_detected"      // EVT-010
 	TypeIngestionJobCompleted       = "ingestion.job_completed"        // EVT-011
 	TypeIngestionJobPartiallyFailed = "ingestion.job_partially_failed" // EVT-012
+	TypeIngestionJobFailed          = "ingestion.job_failed"           // ADR-0016
 )
 
 // --- Payload shapes (domain/events.yml) ---
@@ -102,6 +103,19 @@ type JobPartiallyFailedPayload struct {
 	FilesFailed       int                `json:"files_failed"`
 	FailedFileRecords []FailedFileRecord `json:"failed_file_records"`
 	CompletedAt       time.Time          `json:"completed_at"`
+}
+
+// JobFailedPayload is the terminal hard-failure event (ADR-0016
+// event_driven_status). It is emitted when a job cannot run at all — e.g. the
+// clone, exclusion resolve, structure walk, or snapshot create failed before the
+// job could complete — so a subscriber (CTX-001) can transition the project out of
+// its "running" state instead of hanging forever. It carries no secret value.
+type JobFailedPayload struct {
+	JobID         string    `json:"job_id"`
+	ProjectID     string    `json:"project_id"`
+	TriggerReason string    `json:"trigger_reason"`
+	ErrorMessage  string    `json:"error_message"`
+	FailedAt      time.Time `json:"failed_at"`
 }
 
 // FailedFileRecord is the INV-004 audit record embedded in EVT-012.
@@ -178,4 +192,11 @@ func (b *Builder) JobCompleted(p JobCompletedPayload) (platformevents.Event, err
 // JobPartiallyFailed builds EVT-012.
 func (b *Builder) JobPartiallyFailed(p JobPartiallyFailedPayload) (platformevents.Event, error) {
 	return b.newEvent(TypeIngestionJobPartiallyFailed, p)
+}
+
+// JobFailed builds the terminal hard-failure event (ADR-0016). Emitted in the
+// same transaction as the failed state change so a hard failure always produces a
+// terminal event (no project status left hanging "running").
+func (b *Builder) JobFailed(p JobFailedPayload) (platformevents.Event, error) {
+	return b.newEvent(TypeIngestionJobFailed, p)
 }

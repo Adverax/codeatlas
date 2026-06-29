@@ -63,7 +63,12 @@ CREATE TABLE IF NOT EXISTS ingestion_file_outcomes (
     -- INV-004: a failed file record must carry file_path, parser and error_message.
     CONSTRAINT ingestion_file_outcomes_failed_complete_chk
         CHECK (outcome <> 'failed'
-               OR (file_path <> '' AND parser IS NOT NULL AND error_message IS NOT NULL))
+               OR (file_path <> '' AND parser IS NOT NULL AND error_message IS NOT NULL)),
+    -- Single-writer backstop: a file may be recorded at most once per job, so a
+    -- re-processed file after a lapsed-claim re-queue (ADR-0015 visibility timeout)
+    -- cannot double-record an outcome. The adapter inserts ON CONFLICT DO NOTHING.
+    CONSTRAINT ingestion_file_outcomes_job_path_uniq
+        UNIQUE (job_id, file_path)
 );
 
 CREATE INDEX IF NOT EXISTS idx_ingestion_file_outcomes_job

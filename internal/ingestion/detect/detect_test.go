@@ -24,6 +24,26 @@ func TestExcluded_DefaultRulesAndReinclude(t *testing.T) {
 	}
 }
 
+// TestExcluded_CoreGitNonOverridable: project rules can never drop the hard core
+// exclusion .git/ — even an explicit "!" re-include cannot expose it (NFR-005).
+func TestExcluded_CoreGitNonOverridable(t *testing.T) {
+	// A hostile/misconfigured rule set that re-includes .git and supplies no .git
+	// exclusion of its own.
+	d := detect.New([]string{"!.git/", "!.git/config", "node_modules/"})
+	for _, p := range []string{".git/config", ".git/objects/ab/cd", ".git/HEAD"} {
+		if !d.Excluded(p) {
+			t.Errorf("Excluded(%q) = false, want true (.git/ must be non-overridable)", p)
+		}
+	}
+	// Non-core paths still honour the project rules.
+	if !d.Excluded("node_modules/x/index.js") {
+		t.Error("node_modules should still be excluded by project rule")
+	}
+	if d.Excluded("app/main.go") {
+		t.Error("ordinary source must not be excluded")
+	}
+}
+
 func TestWalk_ClassifiesFiles(t *testing.T) {
 	root := t.TempDir()
 	write := func(p, c string) {

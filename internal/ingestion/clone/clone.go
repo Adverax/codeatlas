@@ -1,12 +1,14 @@
 // Package clone implements the Repository Cloner / Git ACL (COMP-009) of CTX-002.
 //
 // It performs READ-ONLY clones of a target repository over HTTPS into a temporary
-// workspace, using a credential resolved from the platform credential seam (the
-// token is injected into the clone URL and never logged). This is CTX-002's own
-// git access, distinct from CTX-001's metadata ACL — the two contexts do not
-// share git code (NFR-007). The Git ACL is enforced by construction: only `clone`
-// (a read operation) is ever invoked; nothing here pushes or writes back to the
-// remote.
+// workspace, using a credential resolved from the platform credential seam. The
+// token is supplied OUT OF BAND via a per-invocation `git -c http.extraHeader`
+// AUTHORIZATION header (NFR-005): it is never embedded in the clone URL or remote,
+// so git never persists it to the workspace's .git/config and a PAT never lands on
+// disk. This is CTX-002's own git access, distinct from CTX-001's metadata ACL —
+// the two contexts do not share git code (NFR-007). The Git ACL is enforced by
+// construction: only `clone` (a read operation) is ever invoked; nothing here
+// pushes or writes back to the remote.
 //
 // Resilience: every git invocation runs under a context deadline, and transient
 // failures are retried with exponential backoff + jitter (a clone is idempotent —
@@ -15,6 +17,7 @@ package clone
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -101,11 +104,11 @@ func NewGitCloner(opts Options) *GitCloner {
 
 // Clone shallow-clones spec into a fresh temp workspace and resolves HEAD. It
 // retries transient failures with backoff+jitter, aborting immediately on
-// context cancellation. The token is injected into the URL for the git process
-// only and never appears in returned errors.
+// context cancellation. The token is supplied to the git process out of band (an
+// in-memory http.extraHeader) and never appears in the workspace on disk nor in
+// returned errors.
 func (g *GitCloner) Clone(ctx context.Context, spec Spec) (Workspace, error) {
-	cloneURL, err := injectToken(spec.RepositoryURL, spec.Token)
-	if err != nil {
+	if err := validateRepoURL(spec.RepositoryURL); err != nil {
 		return Workspace{}, err
 	}
 
@@ -114,7 +117,7 @@ func (g *GitCloner) Clone(ctx context.Context, spec Spec) (Workspace, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Workspace{}, ctxErr
 		}
-		ws, attemptErr := g.attempt(ctx, cloneURL, spec.Branch)
+		ws, attemptErr := g.attempt(ctx, spec.RepositoryURL, spec.Branch, spec.Token)
 		if attemptErr == nil {
 			return ws, nil
 		}
@@ -125,12 +128,12 @@ func (g *GitCloner) Clone(ctx context.Context, spec Spec) (Workspace, error) {
 			}
 		}
 	}
-	// lastErr is already redacted (git errors include the *file* URL we pass, not
-	// the token, because attempt() redacts before wrapping).
+	// lastErr is already redacted (attempt() redacts the token + auth header
+	// before wrapping), so no credential reaches a returned error.
 	return Workspace{}, fmt.Errorf("clone: exhausted %d attempts: %w", g.opts.MaxAttempts, lastErr)
 }
 
-func (g *GitCloner) attempt(ctx context.Context, cloneURL, branch string) (Workspace, error) {
+func (g *GitCloner) attempt(ctx context.Context, repoURL, branch, token string) (Workspace, error) {
 	dir, err := os.MkdirTemp(g.opts.TmpDir, "codeatlas-clone-")
 	if err != nil {
 		return Workspace{}, fmt.Errorf("clone: create workspace: %w", err)
@@ -139,15 +142,24 @@ func (g *GitCloner) attempt(ctx context.Context, cloneURL, branch string) (Works
 	cctx, cancel := context.WithTimeout(ctx, g.opts.Timeout)
 	defer cancel()
 
-	args := []string{"clone", "--depth", "1", "--single-branch"}
+	// `-c` is a TOP-LEVEL git flag (before the subcommand): the config applies to
+	// this invocation ONLY and is NOT written to the cloned repo's .git/config, so
+	// the PAT never persists on disk. (`git clone --config` WOULD persist it — we
+	// deliberately do not use that.)
+	args := []string{}
+	if token != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		args = append(args, "-c", "http.extraHeader=AUTHORIZATION: basic "+auth)
+	}
+	args = append(args, "clone", "--depth", "1", "--single-branch")
 	if branch != "" {
 		args = append(args, "--branch", branch)
 	}
-	args = append(args, cloneURL, dir)
+	args = append(args, repoURL, dir)
 
 	if err := runGit(cctx, "", args...); err != nil {
 		_ = os.RemoveAll(dir)
-		return Workspace{}, redact(err, cloneURL)
+		return Workspace{}, redact(err, token)
 	}
 
 	commit, err := headCommit(cctx, dir)
@@ -217,31 +229,29 @@ func gitEnv() []string {
 	)
 }
 
-// injectToken embeds the token as the userinfo of an HTTPS URL. Only https is
-// permitted (a token must never travel over plaintext http).
-func injectToken(repoURL, token string) (string, error) {
+// validateRepoURL requires an https clone URL: a token (carried in the
+// AUTHORIZATION header) must never travel over plaintext http.
+func validateRepoURL(repoURL string) error {
 	u, err := url.Parse(repoURL)
 	if err != nil {
-		return "", fmt.Errorf("clone: parse repository url: %w", err)
+		return fmt.Errorf("clone: parse repository url: %w", err)
 	}
 	if u.Scheme != "https" {
-		return "", fmt.Errorf("clone: repository url must be https, got %q", u.Scheme)
+		return fmt.Errorf("clone: repository url must be https, got %q", u.Scheme)
 	}
-	if token != "" {
-		// x-access-token is accepted by GitHub/GitLab/Bitbucket for PAT auth.
-		u.User = url.UserPassword("x-access-token", token)
-	}
-	return u.String(), nil
+	return nil
 }
 
-// redact strips the token-bearing clone URL out of an error so a credential can
-// never leak into a log line (NFR-005).
-func redact(err error, cloneURL string) error {
-	msg := err.Error()
-	if u, perr := url.Parse(cloneURL); perr == nil && u.User != nil {
-		u.User = url.User("x-access-token")
-		safe := u.String()
-		msg = strings.ReplaceAll(msg, cloneURL, safe)
+// redact strips the credential out of an error so it can never leak into a log
+// line (NFR-005). It removes BOTH the bare token and its base64 AUTHORIZATION
+// form, so neither a git echo of the -c value nor a re-encoded header can leak it.
+func redact(err error, token string) error {
+	if token == "" {
+		return err
 	}
+	msg := err.Error()
+	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	msg = strings.ReplaceAll(msg, auth, "REDACTED")
+	msg = strings.ReplaceAll(msg, token, "REDACTED")
 	return errors.New(msg)
 }

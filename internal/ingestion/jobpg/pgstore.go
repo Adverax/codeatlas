@@ -109,13 +109,22 @@ func (s *Store) LoadJob(ctx context.Context, jobID string) (*job.IngestionJob, e
 }
 
 // StartJob persists the running transition and the JobStarted event atomically.
+// The UPDATE is guarded so it only fires while the job is still pending/running
+// (running tolerates a crash-recovery re-entry by the new owner). A zero-row
+// result means the job already reached a terminal state under another worker —
+// reported as job.ErrLostClaim so the orchestrator aborts without emitting the
+// event (the DB row is the single-writer authority; ADR-0011).
 func (s *Store) StartJob(ctx context.Context, j *job.IngestionJob, started platformevents.Event) error {
 	return s.withinTx(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
-			`UPDATE ingestion_jobs SET status=$2, commit_hash=$3, started_at=$4 WHERE id=$1`,
+		tag, err := tx.Exec(ctx,
+			`UPDATE ingestion_jobs SET status=$2, commit_hash=$3, started_at=$4
+			 WHERE id=$1 AND status IN ('pending', 'running')`,
 			j.ID(), string(j.Status()), j.CommitHash(), j.StartedAt())
 		if err != nil {
 			return fmt.Errorf("jobpg: update start: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return job.ErrLostClaim
 		}
 		return platformevents.Write(ctx, tx, started)
 	})
@@ -125,17 +134,38 @@ const insertOutcomeSQL = `
 INSERT INTO ingestion_file_outcomes
     (job_id, file_path, outcome, language, parser, skip_reason, error_message,
      secret_type, chunk_count, content_hash, recorded_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT (job_id, file_path) DO NOTHING`
 
-// SaveOutcome persists one file outcome row and its events atomically.
+// SaveOutcome persists one file outcome row and its events atomically. It is
+// guarded twice against a lapsed-claim double-write: (1) the job must still be
+// running — a terminal job means another worker took over, reported as
+// job.ErrLostClaim (no outcome, no event); (2) the (job_id, file_path) UNIQUE
+// constraint + ON CONFLICT DO NOTHING make a re-processed file a no-op so it can
+// never double-record an outcome.
 func (s *Store) SaveOutcome(ctx context.Context, jobID string, o job.FileOutcome, evts []platformevents.Event) error {
 	return s.withinTx(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, insertOutcomeSQL,
+		var status string
+		if err := tx.QueryRow(ctx,
+			`SELECT status FROM ingestion_jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&status); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return job.ErrJobNotFound
+			}
+			return fmt.Errorf("jobpg: lock job for outcome: %w", err)
+		}
+		if status != string(job.StatusRunning) {
+			return job.ErrLostClaim
+		}
+		tag, err := tx.Exec(ctx, insertOutcomeSQL,
 			jobID, o.Path, string(o.Outcome), nullable(o.Language), nullable(o.Parser),
 			nullable(o.SkipReason), nullable(o.ErrorMessage), nullable(o.SecretType),
 			o.ChunkCount, nullable(o.ContentHash), o.RecordedAt)
 		if err != nil {
 			return fmt.Errorf("jobpg: insert outcome: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			// File already recorded (re-processed): do not re-emit its events.
+			return nil
 		}
 		for _, e := range evts {
 			if err := platformevents.Write(ctx, tx, e); err != nil {
@@ -146,34 +176,51 @@ func (s *Store) SaveOutcome(ctx context.Context, jobID string, o job.FileOutcome
 	})
 }
 
-// CompleteJob persists the terminal transition and the completion event.
+// CompleteJob persists the terminal transition and the completion event. The
+// UPDATE is the single-writer gate: it fires only while the job is still running,
+// so exactly one worker flips running→terminal and writes the completion event. A
+// zero-row result (already terminated by another worker after a lapsed claim) is
+// reported as job.ErrLostClaim and the event is not written.
 func (s *Store) CompleteJob(ctx context.Context, j *job.IngestionJob, completion platformevents.Event) error {
 	c := j.Counts()
 	return s.withinTx(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 UPDATE ingestion_jobs
 SET status=$2, snapshot_id=$3, files_indexed=$4, files_skipped=$5, files_failed=$6,
     chunks_created=$7, embeddings_created=$8, embeddings_reused=$9, completed_at=$10
-WHERE id=$1`,
+WHERE id=$1 AND status='running'`,
 			j.ID(), string(j.Status()), nullableUUID(j.SnapshotID()),
 			c.FilesIndexed, c.FilesSkipped, c.FilesFailed,
 			c.ChunksCreated, c.EmbeddingsCreated, c.EmbeddingsReused, j.CompletedAt())
 		if err != nil {
 			return fmt.Errorf("jobpg: update complete: %w", err)
 		}
+		if tag.RowsAffected() == 0 {
+			return job.ErrLostClaim
+		}
 		return platformevents.Write(ctx, tx, completion)
 	})
 }
 
-// FailJob persists a hard-failed terminal transition (no snapshot, no event).
-func (s *Store) FailJob(ctx context.Context, j *job.IngestionJob) error {
-	_, err := s.pool.Exec(ctx,
-		`UPDATE ingestion_jobs SET status=$2, completed_at=$3 WHERE id=$1`,
-		j.ID(), string(j.Status()), j.CompletedAt())
-	if err != nil {
-		return fmt.Errorf("jobpg: update fail: %w", err)
-	}
-	return nil
+// FailJob persists a hard-failed terminal transition (no snapshot) and writes the
+// IngestionJobFailed event in the SAME transaction (ADR-0016) so a hard failure
+// always yields a terminal event. The UPDATE is guarded on the non-terminal
+// statuses; a zero-row result (already terminated by another worker) is reported
+// as job.ErrLostClaim and the event is not written.
+func (s *Store) FailJob(ctx context.Context, j *job.IngestionJob, failed platformevents.Event) error {
+	return s.withinTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE ingestion_jobs SET status=$2, completed_at=$3
+			 WHERE id=$1 AND status IN ('pending', 'running')`,
+			j.ID(), string(j.Status()), j.CompletedAt())
+		if err != nil {
+			return fmt.Errorf("jobpg: update fail: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return job.ErrLostClaim
+		}
+		return platformevents.Write(ctx, tx, failed)
+	})
 }
 
 // CreateSnapshot persists a snapshot row for a completed job (INV-005) and

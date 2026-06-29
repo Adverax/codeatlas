@@ -73,7 +73,12 @@ func (m *memStore) CompleteJob(_ context.Context, _ *job.IngestionJob, completio
 	return nil
 }
 
-func (m *memStore) FailJob(_ context.Context, _ *job.IngestionJob) error { return nil }
+func (m *memStore) FailJob(_ context.Context, _ *job.IngestionJob, failed platformevents.Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, failed)
+	return nil
+}
 
 func (m *memStore) CreateSnapshot(_ context.Context, projectID, jobID, _ string) (string, error) {
 	m.mu.Lock()
