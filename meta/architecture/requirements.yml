@@ -1,0 +1,1047 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+functional:
+  - id: FR-001
+    statement: >
+      The system must allow a Tech Lead/Architect to create a project and connect
+      a Git repository via URL and access token, triggering automatic ingestion.
+    source: [US-001]
+    acceptance:
+      - id: AC-001
+        given: a valid GitHub repository URL and a personal access token with read scope
+        when: an authenticated Tech Lead submits CreateProject + ConnectRepository
+        then: >
+          returns 201, ProjectCreated and RepositoryConnected events emitted,
+          IngestionJob starts automatically (POL-001)
+        kind: happy
+        policy: POL-001
+        test: TestCreateProject_ConnectsRepoAndStartsIngestion
+      - id: AC-002
+        given: a repository URL that returns HTTP 404 from the Git host
+        when: an authenticated Tech Lead submits ConnectRepository
+        then: returns 422 with error code "repository_not_found", no RepositoryConnected emitted
+        kind: negative
+        test: TestConnectRepository_RejectsInvalidURL
+      - id: AC-003
+        given: the Git host provider (EXT-001) is unreachable (timeout)
+        when: an authenticated Tech Lead submits ConnectRepository
+        then: returns 503 with error code "git_host_unavailable", no IngestionJob started
+        kind: error
+        test: TestConnectRepository_HandlesGitHostTimeout
+      - id: AC-004
+        given: a user without project-creation permission
+        when: they submit CreateProject
+        then: returns 403, no project persisted
+        kind: authz
+        test: TestCreateProject_DeniesUnauthorizedUser
+      - id: AC-086
+        given: a project whose only completed IngestionJob is rolled back or deleted
+        when: the project's status is queried
+        then: project status is no longer "indexed" (reverts to "pending" or "failed")
+        kind: boundary
+        invariant: INV-001
+        test: TestProject_StatusNotIndexedWithoutCompletedJob
+      - id: AC-087
+        given: a project with an empty repository_url string
+        when: StartIngestion is attempted for that project
+        then: returns 422 with error code "repository_url_required"; IngestionJobStarted not emitted
+        kind: negative
+        invariant: INV-002
+        test: TestProject_IngestionBlockedWhenRepositoryURLEmpty
+
+  - id: FR-002
+    statement: >
+      The system must allow configuration of file and directory exclusion rules
+      per project so that irrelevant content (.git, node_modules, vendor, build
+      artifacts, binaries, generated files) is skipped during ingestion.
+    source: [US-002]
+    acceptance:
+      - id: AC-005
+        given: a project with default exclusion rules and a repository containing node_modules/
+        when: an authenticated Tech Lead saves ConfigureExclusionRules with default patterns
+        then: >
+          ExclusionRulesConfigured emitted; next IngestionJob skips all files under
+          node_modules/, emitting FileSkipped for each
+        kind: happy
+        test: TestConfigureExclusionRules_SkipsNodeModules
+      - id: AC-006
+        given: an exclusion pattern that is syntactically invalid (e.g. unclosed bracket)
+        when: an authenticated Tech Lead submits ConfigureExclusionRules with that pattern
+        then: returns 422, exclusion rules not changed, ExclusionRulesConfigured not emitted
+        kind: negative
+        test: TestConfigureExclusionRules_RejectsInvalidPattern
+      - id: AC-007
+        given: a project where vendor/ is explicitly enabled in exclusion rules
+        when: the next IngestionJob runs
+        then: files under vendor/ are indexed, not skipped
+        kind: boundary
+        test: TestConfigureExclusionRules_VendorOverrideEnablesVendorDir
+
+  - id: FR-003
+    statement: >
+      The system must index README files, Markdown documents, ADRs, API docs,
+      OpenAPI specs, SQL migrations, code comments, package-level docs, and
+      internal technical notes as searchable chunks.
+    source: [US-003]
+    acceptance:
+      - id: AC-008
+        given: a repository containing README.md, docs/adr/001-postgres.md, openapi.yaml, and a SQL migration
+        when: an IngestionJob runs for that repository
+        then: >
+          FileIndexed events emitted for each; chunks created with heading-path metadata
+          for Markdown and migration-order metadata for SQL
+        kind: happy
+        test: TestIngestion_IndexesDocumentationTypes
+      - id: AC-009
+        given: a .docx binary file in the repository root
+        when: the IngestionJob encounters it
+        then: FileSkipped emitted with skip_reason=binary; no chunk created
+        kind: negative
+        test: TestIngestion_SkipsBinaryDocFiles
+      - id: AC-010
+        given: a Markdown file with a malformed YAML front-matter block
+        when: the IngestionJob parses it
+        then: >
+          FileFailed emitted with parser=markdown and a descriptive error_message;
+          pipeline continues to next file
+        kind: error
+        test: TestIngestion_HandlesMalformedMarkdownGracefully
+
+  - id: FR-004
+    statement: >
+      The system must support Level-1 code indexing: splitting code files into
+      text chunks and indexing them as searchable content even for languages
+      without structural (AST) support.
+    source: [US-004]
+    acceptance:
+      - id: AC-011
+        given: a Python file (unsupported for AST) with 500 lines
+        when: the IngestionJob processes it
+        then: >
+          FileIndexed emitted; file split into ≥1 text chunks each ≤512 tokens;
+          chunks carry file_path and line_range
+        kind: happy
+        test: TestIngestion_Level1TextChunkingForUnsupportedLanguage
+      - id: AC-012
+        given: an empty source file (0 bytes)
+        when: the IngestionJob encounters it
+        then: FileSkipped emitted with skip_reason=empty; no chunk created
+        kind: boundary
+        test: TestIngestion_SkipsEmptyFiles
+
+  - id: FR-005
+    statement: >
+      For supported languages (Go, Java, SQL, Markdown), the system must perform
+      Level-2 AST-aware chunking, extracting structural elements (packages, types,
+      interfaces, functions, methods, SQL objects) with symbol metadata.
+    source: [US-005]
+    acceptance:
+      - id: AC-013
+        given: a Go file defining package auth with two exported functions and one method
+        when: the IngestionJob parses it with the AST parser
+        then: >
+          FileIndexed emitted; ≥3 chunks created — one per function/method — each
+          carrying symbol_name, package_name, receiver_name (if method), start_line,
+          end_line
+        kind: happy
+        test: TestIngestion_GoASTChunkingExtractsSymbols
+      - id: AC-014
+        given: a Go file with a syntax error that breaks the AST parser
+        when: the IngestionJob encounters it
+        then: >
+          system falls back to Level-1 text chunking for that file;
+          FileIndexed emitted with chunk_type=text_fallback
+        kind: error
+        test: TestIngestion_GoASTFallsBackToTextOnParseError
+      - id: AC-015
+        given: a SQL migration file with 3 CREATE TABLE and 2 CREATE INDEX statements
+        when: the IngestionJob parses it
+        then: >
+          ≥5 chunks created, each carrying table_name, operation_type,
+          migration_order, file_path, and line_range
+        kind: boundary
+        test: TestIngestion_SQLChunkingExtractsDDLStatements
+
+  - id: FR-006
+    statement: >
+      The system must allow a user to submit a natural-language question and receive
+      a grounded answer with citations (file path, line range, symbol name,
+      commit hash, last-indexed date) within 10 seconds.
+    source: [US-006]
+    acceptance:
+      - id: AC-016
+        given: a project with ≥10 indexed Go files and the question "Where is JWT validation implemented?"
+        when: an authenticated Developer submits SubmitQuestion
+        then: >
+          AnswerGenerated emitted within 10 s; answer contains ≥1 citation with
+          file_path, start_line, end_line, and commit_hash
+        kind: happy
+        invariant: INV-009
+        test: TestSubmitQuestion_ReturnsAnswerWithCitations
+      - id: AC-017
+        given: a project indexed from a repository with no authentication code whatsoever
+        when: an authenticated Developer asks "How does JWT validation work?"
+        then: InsufficientEvidenceReported emitted; response explicitly states evidence is insufficient
+        kind: negative
+        invariant: INV-010
+        test: TestSubmitQuestion_InsufficientEvidenceWhenNoJWT
+      - id: AC-018
+        given: the LLM provider (EXT-002) returns HTTP 503
+        when: an authenticated Developer submits SubmitQuestion
+        then: returns 503 with error code "llm_unavailable"; no AnswerGenerated emitted
+        kind: error
+        test: TestSubmitQuestion_HandlesLLMProviderUnavailable
+      - id: AC-019
+        given: a user who is not a member of project P
+        when: they submit SubmitQuestion targeting project P
+        then: returns 403; no retrieval performed
+        kind: authz
+        test: TestSubmitQuestion_DeniesAccessToUnauthorizedProject
+
+  - id: FR-007
+    statement: >
+      Answers must clearly separate facts found in the indexed project from the
+      agent's reasoning and from assumptions made under insufficient data.
+    source: [US-007]
+    acceptance:
+      - id: AC-020
+        given: a question about a module's architecture with 5 relevant chunks found
+        when: AnswerGenerated is produced
+        then: >
+          answer text includes distinct Facts, Reasoning, and Assumptions sections;
+          each factual statement is accompanied by a citation
+        kind: happy
+        test: TestAnswer_SeparatesFactsReasoningAssumptions
+      - id: AC-021
+        given: a question where only 2 weakly relevant chunks are found (below confidence threshold)
+        when: AnswerGenerated is produced with those chunks
+        then: >
+          Reasoning and Assumptions sections clearly mark which statements are inferred
+          vs. directly evidenced; no unsourced claim appears in the Facts section
+        kind: negative
+        invariant: INV-010
+        test: TestAnswer_NoUnsourcedClaimsInFactsSection
+      - id: AC-022
+        given: a question that requires an assumption about a pattern not explicitly documented
+        when: the assumption is included in the answer
+        then: assumption is labelled as "unconfirmed" and not presented as a fact
+        kind: boundary
+        test: TestAnswer_MarksUnconfirmedAssumptionsExplicitly
+
+  - id: FR-008
+    statement: >
+      When the system cannot confirm an answer from indexed sources, it must
+      explicitly state this and must not fabricate architectural details.
+    source: [US-008]
+    acceptance:
+      - id: AC-023
+        given: a question about a feature that does not exist in the indexed repository
+        when: SubmitQuestion is processed and no relevant chunks meet the evidence threshold
+        then: >
+          InsufficientEvidenceReported emitted; response text contains an explicit
+          "insufficient evidence" or "I cannot confirm" statement
+        kind: happy
+        invariant: INV-010
+        test: TestInsufficientEvidence_ExplicitStatement
+      - id: AC-024
+        given: a follow-up question where the user insists the system provide an answer despite no evidence
+        when: SubmitQuestion processed again with the same insufficient context
+        then: >
+          system reaffirms insufficiency; does not invent architecture or produce
+          hallucinated file paths or function names
+        kind: negative
+        invariant: INV-010
+        test: TestInsufficientEvidence_NoHallucinationUnderPressure
+
+  - id: FR-009
+    statement: >
+      For a module-risk question the system must identify and list architectural
+      risks (missing tests, docs, ADRs, error handling, retries, idempotency,
+      observability, ownership boundaries), each backed by cited evidence.
+    source: [US-009]
+    acceptance:
+      - id: AC-025
+        given: a project with a "payments" module having no test files and no ADR
+        when: a Tech Lead asks "What are the architectural risks in the payments module?"
+        then: >
+          AnswerGenerated emitted; answer lists ≥2 identified risks each with at least
+          one citation referencing a file path in the payments module
+        kind: happy
+        test: TestRiskAnalysis_IdentifiesMissingTestsAndADR
+      - id: AC-026
+        given: a module with no test files indexed
+        when: a risk question is asked about that module
+        then: >
+          answer explicitly includes "missing tests" as a risk, citing the module
+          directory path as evidence
+        kind: boundary
+        test: TestRiskAnalysis_FlagsMissingTestsAsRisk
+      - id: AC-027
+        given: a user without access to project P
+        when: they ask a risk question targeting project P
+        then: returns 403; no retrieval performed
+        kind: authz
+        test: TestRiskAnalysis_DeniesUnauthorizedProject
+
+  - id: FR-010
+    statement: >
+      The system must generate an onboarding plan on request: step-by-step guide
+      covering how to run the project, what docs to read, which directories to
+      study, key business processes, and questions to ask the team.
+    source: [US-010]
+    acceptance:
+      - id: AC-028
+        given: a repository with README.md, docker-compose.yml, and Makefile indexed
+        when: a New Developer asks "Generate an onboarding plan for a new developer"
+        then: >
+          AnswerGenerated emitted; answer includes ≥4 steps: how to run, what to read,
+          directories to explore, recommended team questions; each step cites ≥1 source
+        kind: happy
+        test: TestOnboarding_GeneratesPlanWithSteps
+      - id: AC-029
+        given: a repository with no README and no setup documentation indexed
+        when: a New Developer requests an onboarding plan
+        then: >
+          AnswerGenerated emitted; answer explicitly notes absence of setup docs and
+          suggests what to ask the team; does not fabricate setup steps
+        kind: boundary
+        test: TestOnboarding_HandlesNoReadmeGracefully
+
+  - id: FR-011
+    statement: >
+      The system must combine vector (semantic) search with keyword (BM25) search
+      using a configurable scoring formula, applying higher keyword weight for
+      queries containing exact identifiers.
+    source: [US-011]
+    acceptance:
+      - id: AC-030
+        given: a repository with 500 chunks indexed and a conceptual question "How is error handling structured?"
+        when: retrieval runs for that question
+        then: >
+          ≥3 semantically relevant chunks returned even if "error handling" exact phrase
+          does not appear; vector search contributed to results
+        kind: happy
+        test: TestRetrieval_VectorSearchFindsSemanticallyRelatedChunks
+      - id: AC-031
+        given: a repository containing a function named "reconcilePayments" and a query for "reconcilePayments"
+        when: retrieval runs for that exact identifier query
+        then: >
+          chunk containing "reconcilePayments" is in top-3 results;
+          keyword search contributed the match
+        kind: happy
+        test: TestRetrieval_KeywordSearchFindsExactFunctionName
+      - id: AC-032
+        given: a query consisting entirely of a SQL table name "user_accounts"
+        when: retrieval scoring is applied
+        then: keyword_score weight is increased above the default 0.4
+        kind: boundary
+        test: TestRetrieval_IdentifierQueryIncreasesKeywordWeight
+      - id: AC-033
+        given: an empty question string
+        when: SubmitQuestion is called with it
+        then: returns 400 with error code "empty_question"; no retrieval performed
+        kind: boundary
+        test: TestSubmitQuestion_RejectsEmptyQuestion
+
+  - id: FR-012
+    statement: >
+      Retrieved chunks must be reranked by question relevance, freshness, file type,
+      chunk proximity, symbol metadata, documentation quality, and reference frequency,
+      completing within 2 seconds.
+    source: [US-012]
+    acceptance:
+      - id: AC-034
+        given: 20 candidate chunks retrieved for a question about Go HTTP handlers
+        when: the reranker (EXT-004) processes them
+        then: >
+          top-5 chunks after reranking contain handler-related Go files at higher rank
+          than generic utility files that matched on lower-signal keywords
+        kind: happy
+        test: TestReranking_ElevatesHigherRelevanceChunks
+      - id: AC-035
+        given: the reranker provider (EXT-004) is unreachable
+        when: reranking is attempted
+        then: >
+          retrieval pipeline continues without reranking (raw hybrid scores used);
+          AnswerGenerated still emitted; error logged but no 5xx returned to user
+        kind: error
+        test: TestReranking_GracefulDegradationOnProviderFailure
+        # OPEN: this test relies on the reranker being "optional" at runtime, yet
+        # it is listed as mandatory in MVP scope. DEC-004 tracks this.
+      - id: AC-036
+        given: 50 candidate chunks to rerank under normal system load
+        when: the reranker is called
+        then: reranking completes in ≤2 000 ms (p95)
+        kind: boundary
+        test: BenchReranking_CompletesWithin2s_p95
+        # NFR-004 link: see NFR-004 acceptance
+
+  - id: FR-013
+    statement: >
+      The system must assemble a focused final context (top-ranked chunks plus
+      required neighboring chunks and metadata) without passing the entire project
+      to the LLM.
+    source: [US-013]
+    acceptance:
+      - id: AC-037
+        given: 100 reranked chunks for a question about the auth module
+        when: context assembly runs with a 4 000-token budget
+        then: >
+          context passed to LLM contains ≤top-K chunks (K determined by token budget);
+          each chunk entry carries file_path, line_range, symbol_name, snapshot_id
+        kind: happy
+        test: TestContextAssembly_RespectsTokenBudget
+      - id: AC-038
+        given: a project with 50 000 chunks total
+        when: context assembly runs for any question
+        then: >
+          LLM prompt never exceeds the configured token limit regardless of project size;
+          total chunk count in context ≤ max_context_chunks setting
+        kind: boundary
+        test: TestContextAssembly_NeverExceedsTokenLimit
+
+  - id: FR-014
+    statement: >
+      When the repository changes, only changed files must be reindexed (by commit hash
+      and content hash comparison); stale chunks from removed or modified files must
+      be removed; unchanged embeddings must be preserved.
+    source: [US-014]
+    acceptance:
+      - id: AC-039
+        given: >
+          a project with snapshot S1 (commit A) containing 50 chunks; a new commit B
+          modifying 3 files and adding 1 new file
+        when: TriggerReindex is called and the new IngestionJob runs
+        then: >
+          EVT-007 FileIndexed emitted for the 4 changed/added files only;
+          46 unchanged chunks retained from S1; snapshot S2 created
+        kind: happy
+        policy: POL-002
+        test: TestReindex_ProcessesOnlyChangedFiles
+      - id: AC-040
+        given: a project where TriggerReindex is called twice with the same commit hash
+        when: the second IngestionJob runs
+        then: >
+          no new chunks or embeddings created; IngestionJobCompleted emitted with
+          files_indexed=0, embeddings_created=0
+        kind: idempotency
+        invariant: INV-007
+        test: TestReindex_SameCommitHashProducesNoDuplicates
+      - id: AC-041
+        given: a file that existed in snapshot S1 and was deleted in commit B
+        when: reindexing produces snapshot S2
+        then: chunks from the deleted file are absent from S2's active chunk set
+        kind: boundary
+        test: TestReindex_RemovesChunksForDeletedFiles
+      - id: AC-042
+        given: TriggerReindex called for a project_id that does not exist
+        when: the command is processed
+        then: returns 404 with error code "project_not_found"
+        kind: negative
+        test: TestReindex_RejectsNonExistentProject
+
+  - id: FR-015
+    statement: >
+      The ingestion pipeline must run asynchronously in the background so that
+      users can connect large repositories without blocking the API response.
+    source: [US-015]
+    acceptance:
+      - id: AC-043
+        given: a repository with 10 000 source files
+        when: ConnectRepository is submitted and POL-001 fires
+        then: >
+          API returns 202 Accepted immediately; IngestionJobStarted emitted
+          asynchronously; user can query project status without waiting
+        kind: happy
+        policy: POL-001
+        test: TestIngestion_Returns202ImmediatelyForLargeRepo
+      - id: AC-044
+        given: two separate projects simultaneously triggering ingestion jobs
+        when: both IngestionJobs run concurrently
+        then: >
+          chunks and embeddings from project A do not appear in project B's snapshot;
+          both jobs complete independently
+        kind: concurrency
+        test: TestIngestion_TwoConcurrentJobsDoNotCrossContaminate
+      - id: AC-045
+        given: the embedding model provider (EXT-003) returns 500 for all requests during an ingestion run
+        when: the IngestionJob attempts to embed chunks
+        then: >
+          job records all files as failed; IngestionJobPartiallyFailed or
+          IngestionJobFailed emitted; error details exposed in observability metrics
+        kind: error
+        test: TestIngestion_HandlesEmbeddingProviderFailure
+      - id: AC-088
+        given: an IngestionJob that has processed all files and calls CompleteIngestion
+        when: IngestionJobCompleted is emitted
+        then: the job record carries a non-null snapshot_id referencing a persisted snapshot
+        kind: boundary
+        invariant: INV-005
+        test: TestIngestion_CompletedJobHasSnapshotID
+
+  - id: FR-016
+    statement: >
+      A failed file during ingestion must not stop the pipeline; the failure must be
+      recorded (file path, parser, error message, timestamp) and the file marked
+      partially indexed or failed.
+    source: [US-016]
+    acceptance:
+      - id: AC-046
+        given: an ingestion job processing 100 files where file 42 has an invalid Go syntax
+        when: ProcessFile runs for file 42
+        then: >
+          FileFailed emitted for file 42 with parser=go_ast, error_message=<parse error>,
+          timestamp set; IngestionJob continues to file 43
+        kind: happy
+        invariant: INV-004
+        test: TestIngestion_FailedFileLoggedAndPipelineContinues
+      - id: AC-047
+        given: an ingestion job where all 100 files fail to parse
+        when: CompleteIngestion is called
+        then: >
+          IngestionJobPartiallyFailed emitted (not IngestionJobCompleted);
+          job status is "partially_failed"; all 100 failure records present
+        kind: boundary
+        invariant: INV-003
+        test: TestIngestion_AllFilesFailedProducesPartiallyFailed
+      - id: AC-048
+        given: a file that fails during embedding (not parsing)
+        when: FileFailed is recorded
+        then: record includes file_path, parser="embedding", error_message, and timestamp
+        kind: error
+        invariant: INV-004
+        test: TestIngestion_FailedEmbeddingRecordedWithCorrectParser
+
+  - id: FR-017
+    statement: >
+      The system must not regenerate an embedding when a chunk's content hash is
+      unchanged, reusing the existing embedding instead to reduce cost and prevent
+      duplicates.
+    source: [US-017]
+    acceptance:
+      - id: AC-049
+        given: >
+          a file F whose content_hash matches an existing active Chunk C in the
+          project's previous snapshot
+        when: ProcessFile runs for file F
+        then: >
+          no call made to EXT-003 (embedding model); FileIndexed emitted with
+          embedding_reused=true; Chunk C is included in the new snapshot unchanged
+        kind: idempotency
+        invariant: INV-007
+        policy: POL-004
+        test: TestEmbedding_ReuseWhenContentHashUnchanged
+      - id: AC-050
+        given: >
+          a file F whose content has changed (different content_hash from previous snapshot)
+        when: ProcessFile runs for file F
+        then: >
+          new embedding generated via EXT-003; old Chunk removed from new snapshot;
+          FileIndexed emitted with embedding_reused=false
+        kind: happy
+        test: TestEmbedding_RegeneratesWhenContentHashChanged
+      - id: AC-089
+        given: >
+          an IngestionJob that completes for a project with 20 files
+        when: IngestionJobCompleted is emitted and the snapshot is marked indexed
+        then: >
+          every Chunk in that snapshot has exactly one corresponding Embedding record
+          in the database; 0 Chunks exist without an Embedding
+        kind: boundary
+        invariant: INV-006
+        test: TestIngestion_EveryChunkHasExactlyOneEmbedding
+
+  - id: FR-018
+    statement: >
+      The system must detect and exclude secrets (API keys, private keys, passwords,
+      tokens, .env files, certificates) from indexing, raise a security warning with
+      the file path (without revealing the secret), and never send secrets to the
+      embedding model or LLM.
+    source: [US-018]
+    acceptance:
+      - id: AC-051
+        given: a file containing a hard-coded AWS API key ("AKIAIOSFODNN7EXAMPLE...")
+        when: ProcessFile scans the file during ingestion
+        then: >
+          SecretDetected emitted with secret_type=api_key and file_path (no secret value);
+          FileSkipped emitted with skip_reason=secret_detected;
+          no chunk created; no call to EXT-003
+        kind: happy
+        invariant: INV-008
+        policy: POL-003
+        test: TestSecretDetection_AWSKeyTriggerSkipAndWarning
+      - id: AC-052
+        given: a Go source file containing no secrets, only business logic
+        when: ProcessFile scans it
+        then: no SecretDetected emitted; file indexed normally via FileIndexed
+        kind: negative
+        test: TestSecretDetection_NoFalsePositiveOnCleanFile
+      - id: AC-053
+        given: a .env file containing DATABASE_URL and API_SECRET variables
+        when: ProcessFile encounters it
+        then: >
+          SecretDetected emitted with secret_type=env_file;
+          FileSkipped emitted; entire file excluded from chunks
+        kind: boundary
+        invariant: INV-008
+        test: TestSecretDetection_EnvFileAlwaysExcluded
+      - id: AC-054
+        given: a file with a detected secret
+        when: the entire ingestion job completes
+        then: >
+          no chunk in any snapshot for that project contains any value from
+          that file; EXT-003 received zero calls for that file
+        kind: error
+        invariant: INV-008
+        test: TestSecretDetection_NoSecretValueStoredOrSentToEmbedding
+
+  - id: FR-019
+    statement: >
+      All retrieval must be filtered by user_id, project_id, organization_id,
+      and role so that users only see content from projects they are authorized
+      to access.
+    source: [US-019]
+    acceptance:
+      - id: AC-055
+        given: user U who is a member of projects P1 and P2 (not P3)
+        when: U submits a question targeting project P1
+        then: >
+          only Chunks from P1 are candidates for retrieval; no Chunk from P2 or P3
+          appears in the retrieved set
+        kind: happy
+        test: TestRetrieval_FiltersToAuthorizedProject
+      - id: AC-056
+        given: user U who has no membership in project P3
+        when: U submits a question targeting project P3
+        then: returns 403; no retrieval executed against P3's chunks
+        kind: authz
+        test: TestRetrieval_DeniesAccessToUnauthorizedProject
+      - id: AC-057
+        given: an API request with no authentication token
+        when: SubmitQuestion is called
+        then: returns 401 before any retrieval is performed
+        kind: negative
+        test: TestRetrieval_RejectsUnauthenticatedRequest
+
+  - id: FR-020
+    statement: >
+      The system must allow a CTO/Engineering Manager to configure the LLM data
+      policy per project: allow external LLM provider, deny external LLM provider,
+      or mask sensitive data before sending to the LLM.
+    source: [US-020]
+    acceptance:
+      - id: AC-058
+        given: a project with LLM data policy set to deny_external_llm
+        when: SubmitQuestion is submitted for that project
+        then: >
+          LLM call is blocked; returns 503 with error code "llm_policy_denied";
+          no data sent to EXT-002
+        kind: happy
+        test: TestLLMDataPolicy_DenyExternalBlocksLLMCall
+      - id: AC-059
+        given: a ConfigureLLMDataPolicy request with policy_value="invalid_option"
+        when: it is submitted
+        then: returns 422 with error code "invalid_policy_value"; policy unchanged
+        kind: negative
+        test: TestLLMDataPolicy_RejectsInvalidPolicyValue
+      - id: AC-060
+        given: a Developer (not CTO/EM) attempting to change the LLM data policy
+        when: they submit ConfigureLLMDataPolicy
+        then: returns 403; LLMDataPolicyConfigured not emitted
+        kind: authz
+        test: TestLLMDataPolicy_DeniesNonAdminUser
+
+  - id: FR-021
+    statement: >
+      The system must allow defining a per-project evaluation dataset of test
+      questions with expected sources, and running evaluation that reports
+      retrieval precision, recall, answer groundedness, citation accuracy,
+      hallucination rate, no-answer accuracy, latency, indexing time, and
+      embedding cost.
+    source: [US-021]
+    acceptance:
+      - id: AC-061
+        given: an EvaluationSet with 30 questions each having ≥1 expected_source
+        when: RunEvaluation is submitted
+        then: >
+          EvaluationCompleted emitted containing retrieval_precision,
+          retrieval_recall, answer_groundedness, citation_accuracy,
+          hallucination_rate, no_answer_accuracy, avg_latency_ms,
+          indexing_time_ms, embedding_cost_usd
+        kind: happy
+        invariant: INV-013
+        test: TestEvaluation_ProducesAllRequiredMetrics
+      - id: AC-062
+        given: an EvaluationSet with 0 questions
+        when: RunEvaluation is submitted
+        then: returns 409 with error code "evaluation_set_empty"; EvaluationStarted not emitted
+        kind: negative
+        invariant: INV-013
+        test: TestEvaluation_RejectsEmptySet
+      - id: AC-063
+        given: an EvaluationSet with exactly 30 questions (MVP minimum per §21.4)
+        when: RunEvaluation is submitted
+        then: evaluation runs successfully; all 30 questions processed
+        kind: boundary
+        test: TestEvaluation_AcceptsMinimumQuestionCount
+      - id: AC-064
+        given: an evaluation run where question 15 fails due to a retrieval timeout
+        when: the run processes it
+        then: >
+          question 15 recorded as failed; remaining 29 questions evaluated normally;
+          EvaluationCompleted emitted with partial results
+        kind: error
+        test: TestEvaluation_ContinuesOnPerQuestionFailure
+      - id: AC-090
+        given: AddEvaluationQuestion submitted with an empty expected_sources list
+        when: the command is processed
+        then: returns 422 with error code "expected_source_required"; EvaluationQuestionAdded not emitted
+        kind: negative
+        invariant: INV-014
+        test: TestEvaluationQuestion_RequiresAtLeastOneExpectedSource
+
+  - id: FR-022
+    statement: >
+      The agent must store stable, source-confirmed project knowledge across
+      conversations (architecture decisions, conventions, business rules, glossary,
+      known risks) and reuse it, without auto-saving arbitrary conclusions.
+    source: [US-022]
+    acceptance:
+      - id: AC-065
+        given: >
+          an answer that identifies a confirmed architectural decision (PostgreSQL chosen
+          over MongoDB) backed by a chunk from an ADR file with confidence=high
+        when: StoreAgentMemory is called
+        then: >
+          AgentMemoryStored emitted; entry carries memory_type=architecture_decision,
+          source_citations=[chunk_id], confidence=high
+        kind: happy
+        invariant: INV-011
+        test: TestAgentMemory_StoresConfirmedDecision
+      - id: AC-066
+        given: >
+          an inference made by the LLM with no supporting chunk (e.g. "the team
+          probably uses microservices based on naming conventions")
+        when: the system evaluates whether to store it
+        then: >
+          StoreAgentMemory not called; AgentMemoryStored not emitted;
+          the inference is used in the answer only but not persisted
+        kind: negative
+        invariant: INV-011
+        test: TestAgentMemory_DoesNotStoreUnconfirmedInference
+      - id: AC-067
+        given: >
+          an AgentMemory entry with memory_type=business_rule and content="payments
+          use idempotency keys" already stored for project P
+        when: StoreAgentMemory is called again with identical content+source
+        then: no duplicate entry created; existing entry's updated_at refreshed
+        kind: idempotency
+        test: TestAgentMemory_IdempotentForSameContentAndSource
+      - id: AC-068
+        given: StoreAgentMemory called with memory_type="invalid_type"
+        when: the command is processed
+        then: returns 422; AgentMemoryStored not emitted
+        kind: boundary
+        invariant: INV-012
+        test: TestAgentMemory_RejectsInvalidMemoryType
+
+  - id: FR-023
+    statement: >
+      The agent must maintain short-term conversational context within a session
+      so that follow-up questions stay coherent without the user repeating earlier
+      context.
+    source: [US-023]
+    acceptance:
+      - id: AC-069
+        given: >
+          a conversation where turn 1 asked about "the payments module" and received
+          an AnswerGenerated for it
+        when: the user asks "What are the risks there?" as turn 2
+        then: >
+          system resolves "there" to "the payments module" from conversation context;
+          retrieval scoped to payments-related chunks
+        kind: happy
+        test: TestConversation_FollowUpUsesConversationContext
+      - id: AC-070
+        given: a brand-new conversation session (no prior turns)
+        when: the user asks "What are the risks there?"
+        then: >
+          system does not assume any prior module context; asks for clarification or
+          returns a broad response without scope assumption
+        kind: boundary
+        test: TestConversation_NewSessionStartsFresh
+
+  - id: FR-024
+    statement: >
+      The system must log and expose metrics for ingestion runs, failed files,
+      chunk and embedding counts, retrieval queries, reranked chunks, final context,
+      LLM model, token usage, latency, and cost per question.
+    source: [US-024]
+    acceptance:
+      - id: AC-071
+        given: an IngestionJob that completes for a project with 200 files
+        when: IngestionJobCompleted is emitted
+        then: >
+          metrics exposed: files_indexed, files_skipped, files_failed, chunks_created,
+          embeddings_created, embeddings_reused, indexing_duration_ms
+        kind: happy
+        test: TestObservability_IngestionMetricsEmittedOnCompletion
+      - id: AC-072
+        given: a SubmitQuestion that produces AnswerGenerated
+        when: the answer event is emitted
+        then: >
+          metrics recorded: retrieval_latency_ms, reranking_latency_ms,
+          llm_latency_ms, token_count, cost_usd, llm_model
+        kind: happy
+        test: TestObservability_AnswerMetricsEmittedOnGeneration
+      - id: AC-073
+        given: an IngestionJob where 10 files failed
+        when: IngestionJobPartiallyFailed is emitted
+        then: failed_indexing_count metric incremented by 10
+        kind: boundary
+        test: TestObservability_FailedFilesIncrementFailedCount
+
+  - id: FR-025
+    statement: >
+      The UI must show which source files and line ranges were used as evidence
+      for an answer, with code and Markdown rendering, so users can verify claims.
+    source: [US-025]
+    acceptance:
+      - id: AC-074
+        given: an AnswerGenerated event with 3 citations referencing Go files
+        when: the user opens the citation panel in the UI
+        then: >
+          each citation displayed with: file path, highlighted line range,
+          Go syntax-highlighted code viewer, commit hash, and symbol name
+        kind: happy
+        test: TestUI_CitationPanelShowsFilePathAndHighlightedLines
+      - id: AC-075
+        given: a citation referencing a file that was deleted from the repository after indexing
+        when: the user tries to view that source
+        then: >
+          UI displays the cached chunk content from the snapshot and a warning
+          "file deleted since last index (snapshot S1)"; no 404 propagated to user
+        kind: boundary
+        test: TestUI_HandlesDeletedSourceFileGracefully
+      - id: AC-076
+        given: a user without access to project P tries to fetch a source chunk from P
+        when: the source-view API is called
+        then: returns 403; chunk content not returned
+        kind: authz
+        test: TestUI_DeniesSourceViewForUnauthorizedProject
+
+non_functional:
+  - id: NFR-001
+    category: performance
+    metric: indexing_duration_minutes
+    threshold: "≤15 min"
+    condition: for a repository of ≤100 000 lines of code (LOC)
+    rationale: >
+      Ensures that the system remains usable for normal-sized repositories without
+      requiring overnight wait times. Defined in §18.1 and validated in §21.1.
+    acceptance:
+      - id: AC-077
+        given: a Go repository with exactly 100 000 non-blank source lines
+        when: a full IngestionJob runs from clone to IngestionJobCompleted
+        then: total wall-clock duration ≤ 900 s (15 min)
+        kind: boundary
+        test: BenchIngestion_100kLOCWithin15Min
+
+  - id: NFR-002
+    category: performance
+    metric: answer_latency_p95_seconds
+    threshold: "≤10 s"
+    condition: under normal load (single concurrent user, project ≤100k LOC indexed)
+    rationale: >
+      A 10-second budget is the upper bound for an interactive Q&A experience;
+      longer waits break the developer's flow. Defined in §18.1.
+    acceptance:
+      - id: AC-078
+        given: an indexed project under single-user load
+        when: 50 representative questions are submitted sequentially
+        then: p95 answer latency ≤ 10 000 ms
+        kind: boundary
+        test: BenchAnswer_p95LatencyWithin10s
+
+  - id: NFR-003
+    category: performance
+    metric: retrieval_latency_p95_seconds
+    threshold: "≤1 s"
+    condition: hybrid search over a project with ≤100k chunks
+    rationale: >
+      Retrieval must complete well within the 10 s answer budget to leave headroom
+      for reranking and LLM generation. Defined in §18.1.
+    acceptance:
+      - id: AC-079
+        given: a project with 100 000 indexed chunks
+        when: hybrid search (vector + keyword) runs for a representative query
+        then: p95 retrieval latency ≤ 1 000 ms
+        kind: boundary
+        test: BenchRetrieval_p95LatencyWithin1s
+
+  - id: NFR-004
+    category: performance
+    metric: reranking_latency_p95_seconds
+    threshold: "≤2 s"
+    condition: reranking up to 50 candidate chunks per query
+    rationale: >
+      Reranking must stay within its 2 s budget so that the total retrieval+reranking
+      phase fits within the answer latency budget. Defined in §18.1.
+    # OPEN: CON-002 calls the reranker "optional" yet this NFR and MVP scope treat
+    # it as mandatory. DEC-004 tracks whether a reranker must always be present.
+    acceptance:
+      - id: AC-080
+        given: 50 candidate chunks to be reranked
+        when: the reranker (EXT-004) is called
+        then: p95 reranking latency ≤ 2 000 ms
+        kind: boundary
+        test: BenchReranking_p95LatencyWithin2s
+
+  - id: NFR-005
+    category: security
+    metric: secrets_leaked
+    threshold: "0 incidents"
+    condition: at all times during and after ingestion
+    rationale: >
+      Secrets (API keys, private keys, credentials) must never appear in the vector
+      store, chunk table, LLM prompt, or observability logs. A single leak is a
+      critical security incident. Defined in §15.2.
+    acceptance:
+      - id: AC-081
+        given: a repository where 5 files contain various secret types
+        when: a full IngestionJob runs and completes
+        then: >
+          0 chunks in the database contain any secret value from those files;
+          0 calls to EXT-002 or EXT-003 include secret values in their payloads
+        kind: boundary
+        invariant: INV-008
+        test: TestSecurity_NoSecretInChunksOrLLMPayloads
+
+  - id: NFR-006
+    category: availability
+    metric: duplicate_chunks_on_reindex
+    threshold: "0 duplicates"
+    condition: >
+      when the same ingestion pipeline is re-run on the same commit_hash for a project
+    rationale: >
+      Idempotent indexing is required to prevent degraded retrieval quality caused by
+      duplicate vector entries and to reduce unnecessary embedding costs. Defined in §18.3.
+    acceptance:
+      - id: AC-082
+        given: an IngestionJob that has already completed for commit hash H on project P
+        when: a second IngestionJob runs for the same commit hash H and project P
+        then: >
+          chunk count in the database for (project P, commit H) unchanged after the
+          second run; embedding API (EXT-003) called 0 times
+        kind: idempotency
+        invariant: INV-007
+        test: TestIdempotency_SameCommitHashProducesZeroNewChunks
+
+  - id: NFR-007
+    category: maintainability
+    metric: bounded_context_violations
+    threshold: "0 violations"
+    condition: as measured by import/dependency analysis across context boundaries
+    rationale: >
+      The codebase must be organized into bounded contexts (project_management,
+      ingestion, parsing, chunking, embeddings, retrieval, generation, memory,
+      evaluation) to enable independent development and deployment. Defined in §18.4.
+    acceptance:
+      - id: AC-083
+        given: the production codebase structured according to bounded-context boundaries
+        when: a static dependency analysis tool runs
+        then: >
+          no package in context A directly imports internal packages from context B
+          (only shared interfaces / public contracts are allowed)
+        kind: boundary
+        test: TestArchitecture_NoCrossContextDirectImports
+
+  - id: NFR-008
+    category: scalability
+    metric: concurrent_projects_supported
+    threshold: "≥10 projects per organization"
+    condition: with concurrent background indexing workers
+    rationale: >
+      Multiple teams within an organization will run simultaneous projects;
+      horizontal scaling of workers is required to support this. Defined in §18.2.
+    acceptance:
+      - id: AC-084
+        given: 10 projects each triggering an IngestionJob simultaneously
+        when: all 10 jobs run concurrently
+        then: >
+          all 10 jobs complete within 2× the single-project indexing time;
+          no cross-project chunk contamination observed
+        kind: concurrency
+        test: BenchIngestion_10ConcurrentProjectsNoContamination
+
+  - id: NFR-009
+    category: observability
+    metric: observable_pipeline_events
+    threshold: "100%"
+    condition: >
+      all ingestion runs, failed files, retrieval queries, LLM calls, and answer
+      generations emit structured log entries and metrics
+    rationale: >
+      Full observability is required to debug bad answers and monitor system health.
+      Defined in §17.
+    acceptance:
+      - id: AC-085
+        given: a complete end-to-end flow (ingest + ask + answer)
+        when: the flow is executed once
+        then: >
+          structured log entries exist for: IngestionJobStarted, each FileIndexed/Skipped/Failed,
+          IngestionJobCompleted, QuestionSubmitted, retrieval_query, reranking, context_assembly,
+          LLM call parameters, AnswerGenerated with token_count and cost_usd
+        kind: happy
+        test: TestObservability_AllPipelineStagesEmitLogs
+
+constraints:
+  - id: CON-001
+    type: technical
+    statement: >
+      Backend stack: Go; PostgreSQL with pgvector; Redis; NATS or PostgreSQL outbox
+      pattern for background job queuing.
+    source: "§7.2 of requirements.ru.md"
+
+  - id: CON-002
+    type: technical
+    statement: >
+      AI stack: OpenAI- or Anthropic-compatible LLM provider; an embedding model;
+      an optional reranker model. Self-hosted LLM is out of scope for MVP.
+    source: "§7.2 of requirements.ru.md"
+    # OPEN: "optional reranker" conflicts with mandatory reranking in MVP scope and NFR-004.
+    # DEC-004 tracks this.
+
+  - id: CON-003
+    type: technical
+    statement: >
+      Frontend stack: React or Vue; Monaco code viewer; Markdown renderer;
+      source-citation viewer.
+    source: "§7.2 of requirements.ru.md"
+
+  - id: CON-004
+    type: technical
+    statement: >
+      Infrastructure: Docker Compose for local development (Kubernetes later);
+      optional S3-compatible object storage for repository snapshots.
+    source: "§7.2 of requirements.ru.md"
+
+  - id: CON-005
+    type: organizational
+    statement: >
+      The system must support disabling all external LLM provider calls and
+      masking sensitive data before any LLM API call, to satisfy organizational
+      data-handling policies.
+    source: "§15.3 of requirements.ru.md"
+
+  - id: CON-006
+    type: organizational
+    statement: >
+      The following capabilities are explicitly out of scope for MVP: automatic
+      code-modification agent, pull request creation, full static analysis,
+      full dependency-graph visualization, Jira/Confluence/Slack integrations,
+      self-hosted LLM, multi-tenant enterprise RBAC, fine-tuning, automatic
+      architecture-diagram generation, and production-grade billing.
+    source: "§20 of requirements.ru.md"

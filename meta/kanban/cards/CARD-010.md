@@ -1,0 +1,97 @@
+# CARD-010: Incremental reindex + content-hash reuse + snapshot retention
+
+**Status:** ready
+**Priority:** P2
+**Category:** feature
+**Estimate:** 2d
+**Revision pending:** false
+**Skill:** golang-pro
+**TDD:** —
+**Branch:** card/010-incremental-reindex
+**Worktree:** —
+**Source:** meta/architecture/handoff.md#increment-2
+**Depends on:** CARD-005
+**Review score:** —
+**Started:** —
+**Closed:** —
+**Actual:** —
+**Merge commit:** —
+**Blocked by:** —
+
+## What to implement
+
+Extend the Ingestion Orchestrator (`internal/ingestion/job/**.go`, COMP-007) with incremental reindex logic. When `TriggerReindex` is called for an existing project (FR-014), compare the new commit hash against the previous snapshot's commit hash. If they match, emit `IngestionJobCompleted` with `files_indexed=0, embeddings_created=0` immediately — no re-processing (AC-040, INV-007).
+
+For a new commit hash, walk the changed file set (using `git diff --name-status` between the prior commit and the new one). For each changed or added file, run the full parse → secret-scan → chunk → embed pipeline. For each deleted file, remove its chunks from the new snapshot. Unchanged files are represented by their existing chunks (no re-embedding). Emit `FileIndexed` only for files actually processed.
+
+Content-hash reuse in the Embedding Generator (`internal/ingestion/embed/**.go`, COMP-013) and Chunk Store (`internal/ingestion/store/**.go`, COMP-014): a chunk whose `content_hash` (SHA-256 of chunk_text + chunk_type + symbol_name) already exists in the database for this project is carried forward without calling EXT-003 (ADR-0005, POL-004). This is the dedup invariant — zero duplicate chunks on reindex of the same commit hash (NFR-006).
+
+Implement bounded N-snapshot retention (ADR-0018) in the Snapshot Archive Store (`internal/ingestion/snapshot/**.go`, COMP-015): after a successful reindex, prune snapshots older than the configured retention limit (default: keep last 3). Pruned snapshots have their chunks soft-deleted or marked stale (CMD-014 prune command). The optional EXT-005 clone cache may be used to avoid re-cloning; the PostgreSQL chunk store is always authoritative.
+
+## Acceptance criteria
+
+### FR-014
+
+**AC-039**
+- Given: a project with snapshot S1 (commit A) containing 50 chunks; a new commit B modifying 3 files and adding 1 new file
+- When: TriggerReindex is called and the new IngestionJob runs
+- Then: EVT-007 FileIndexed emitted for the 4 changed/added files only; 46 unchanged chunks retained from S1; snapshot S2 created
+- Test: `TestReindex_ProcessesOnlyChangedFiles`
+
+**AC-040**
+- Given: a project where TriggerReindex is called twice with the same commit hash
+- When: the second IngestionJob runs
+- Then: no new chunks or embeddings created; IngestionJobCompleted emitted with files_indexed=0, embeddings_created=0
+- Test: `TestReindex_SameCommitHashProducesNoDuplicates`
+
+**AC-041**
+- Given: a file that existed in snapshot S1 and was deleted in commit B
+- When: reindexing produces snapshot S2
+- Then: chunks from the deleted file are absent from S2's active chunk set
+- Test: `TestReindex_RemovesChunksForDeletedFiles`
+
+**AC-042**
+- Given: TriggerReindex called for a project_id that does not exist
+- When: the command is processed
+- Then: returns 404 with error code "project_not_found"
+- Test: `TestReindex_RejectsNonExistentProject`
+
+### FR-017
+
+**AC-049**
+- Given: a file F whose content_hash matches an existing active Chunk C in the project's previous snapshot
+- When: ProcessFile runs for file F
+- Then: no call made to EXT-003 (embedding model); FileIndexed emitted with embedding_reused=true; Chunk C is included in the new snapshot unchanged
+- Test: `TestEmbedding_ReuseWhenContentHashUnchanged`
+
+**AC-050**
+- Given: a file F whose content has changed (different content_hash from previous snapshot)
+- When: ProcessFile runs for file F
+- Then: new embedding generated via EXT-003; old Chunk removed from new snapshot; FileIndexed emitted with embedding_reused=false
+- Test: `TestEmbedding_RegeneratesWhenContentHashChanged`
+
+**AC-089**
+- Given: an IngestionJob that completes for a project with 20 files
+- When: IngestionJobCompleted is emitted and the snapshot is marked indexed
+- Then: every Chunk in that snapshot has exactly one corresponding Embedding record in the database; 0 Chunks exist without an Embedding
+- Test: `TestIngestion_EveryChunkHasExactlyOneEmbedding`
+
+### NFR-006
+
+**AC-082**
+- Given: an IngestionJob that has already completed for commit hash H on project P
+- When: a second IngestionJob runs for the same commit hash H and project P
+- Then: chunk count in the database for (project P, commit H) unchanged after the second run; embedding API (EXT-003) called 0 times
+- Test: `TestIdempotency_SameCommitHashProducesZeroNewChunks`
+
+## Architecture context
+
+- **FR:** FR-014, FR-017
+- **NFR:** NFR-006
+- **ADR:** ADR-0005, ADR-0018
+- **Components:** COMP-007 — Ingestion Orchestrator, COMP-013 — Embedding Generator / ACL, COMP-014 — Chunk & Snapshot Repository, COMP-015 — Snapshot Archive Store / ACL
+- **Trace:** meta/architecture/trace.yml
+
+## Worktree notes
+
+—

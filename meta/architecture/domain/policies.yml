@@ -1,0 +1,50 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+policies:
+  - id: POL-001
+    name: AutoStartIngestionOnRepositoryConnected
+    when: EVT-002
+    then: CMD-006
+    rationale: >
+      After a repository is connected the system must immediately begin indexing
+      without requiring a separate user action. The user connected the repo so
+      that the system could index it; requiring a separate "start ingestion" step
+      would be an unnecessary friction.
+
+  - id: POL-002
+    name: AutoStartIngestionOnReindexTriggered
+    when: EVT-004
+    then: CMD-006
+    rationale: >
+      When a reindex is triggered (by the Tech Lead or by detection of a new
+      commit), a new IngestionJob must be started to pick up changed files.
+      Without this policy, triggering a reindex would be a no-op.
+
+  - id: POL-003
+    name: ExcludeFileOnSecretDetected
+    when: EVT-010
+    then: CMD-007
+    rationale: >
+      When a secret is detected in a file during ProcessFile, the file must be
+      immediately marked as skipped (reason=secret_detected) via the same
+      CMD-007 handler. The secret must never be sent to the embedding model
+      or stored in any chunk. A security warning (EVT-008 + EVT-010 pair)
+      must be raised so operators can investigate.
+    # Implementation note: POL-003 is enforced within the CMD-007 handler itself
+    # (detect → skip + emit EVT-010 + EVT-008) rather than as a separate reactive step.
+
+  - id: POL-004
+    name: ReuseEmbeddingOnUnchangedContentHash
+    when: "ProcessFile begins and the file's content_hash matches an existing active Chunk in the project's previous snapshot"
+    then: CMD-007
+    rationale: >
+      Idempotent indexing requires that unchanged content produces no new embeddings.
+      When a file's content_hash is identical to a chunk already present in the
+      previous snapshot, the existing Chunk and its Embedding are reused, preventing
+      duplicate vector entries and reducing embedding-model API costs on incremental
+      reindexes. The EVT-007 payload carries embedding_reused=true in this case.
+    # OPEN: The reranker is described as "optional" in CON-002 yet reranking has an
+    # NFR-004 budget of ≤2 s and is listed as mandatory in MVP scope. DEC-004 tracks
+    # whether the reranker is mandatory or optional, and which implementation to use.

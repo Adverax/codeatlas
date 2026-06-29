@@ -1,0 +1,230 @@
+# generated_by: forge:architect-context-mapping
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+contexts:
+  - id: CTX-001
+    name: Project Management
+    description: >
+      Owns the workspace lifecycle: creating projects, connecting Git repositories,
+      configuring exclusion rules and LLM data policies, and triggering reindexing.
+      Enforces the user/organization access boundary. Entry point for Tech Leads and
+      CTOs to onboard and govern a repository in codeatlas.
+    capabilities: [CAP-001]
+    aggregates: [AGG-001]
+    ubiquitous_language: [TERM-001, TERM-002, TERM-020, TERM-023, TERM-024, TERM-026]
+
+  - id: CTX-002
+    name: Ingestion
+    description: >
+      Owns the background pipeline that transforms a repository into an indexed
+      knowledge base: clone, detect file types, parse (text-level and AST-aware),
+      chunk, embed, store in pgvector, build keyword index, finalise snapshots, and
+      prune stale chunks. Enforces secret detection, incremental reindexing by
+      commit hash and content hash, and per-file resilience. Produces Chunks and
+      Embeddings that CTX-003 consumes for retrieval.
+    capabilities: [CAP-002]
+    aggregates: [AGG-002, AGG-003]
+    ubiquitous_language: [TERM-003, TERM-004, TERM-005, TERM-006, TERM-007, TERM-008, TERM-019, TERM-021, TERM-022, TERM-025]
+
+  - id: CTX-003
+    name: Retrieval and Generation
+    description: >
+      Owns the Q&A experience: hybrid search (semantic vector + BM25 keyword),
+      reranking, context assembly within the LLM token budget, LLM-powered answer
+      generation with mandatory citations, insufficient-evidence reporting, and
+      short-term conversational context. Permission-filters all retrieval by
+      user_id, project_id, organization_id, and role. Consults CTX-004 for stable
+      cross-conversation project knowledge during context assembly.
+    capabilities: [CAP-003]
+    aggregates: [AGG-004]
+    ubiquitous_language: [TERM-009, TERM-010, TERM-011, TERM-012, TERM-013, TERM-014, TERM-015, TERM-017]
+
+  - id: CTX-004
+    name: Agent Memory
+    description: >
+      Owns stable, source-confirmed project knowledge persisted across conversations:
+      architecture decisions, conventions, business rules, glossary terms, and known
+      risks. Entries are written only when a source citation exists and confidence is
+      high; unconfirmed LLM inferences are never auto-saved. Distinct lifecycle from
+      CTX-003's session-scoped Conversations.
+    capabilities: [CAP-004]
+    aggregates: [AGG-005]
+    ubiquitous_language: [TERM-016]
+
+  - id: CTX-005
+    name: Quality Evaluation
+    description: >
+      Owns per-project evaluation datasets and evaluation runs that measure RAG
+      pipeline quality: retrieval precision, recall, answer groundedness, citation
+      accuracy, hallucination rate, no-answer accuracy, latency, indexing time, and
+      embedding cost. Acts as a quality-measurement harness over CTX-003's retrieval
+      and generation pipeline.
+    capabilities: [CAP-005]
+    aggregates: [AGG-006]
+    ubiquitous_language: [TERM-018]
+
+  - id: CTX-006
+    name: Platform Observability
+    description: >
+      Cross-cutting platform context that collects, structures, and exposes metrics
+      and logs for all pipeline stages: ingestion runs, per-file outcomes, retrieval
+      queries, reranking, context assembly, LLM calls, token usage, latency, and
+      cost per question. Enables engineering managers to monitor system health, debug
+      bad answers, and enforce architectural quality boundaries.
+    capabilities: [CAP-006]
+    # NOTE: CAP-006 is intentionally cross-cutting with no domain aggregate.
+    # aggregates is empty by design; do not assign a spurious aggregate to satisfy
+    # the schema. Implementation pattern is tracked in DEC-009.
+    aggregates: []
+    ubiquitous_language: []
+
+context_map:
+  # Entries sorted by from-ID then to-ID ascending.
+
+  - from: CTX-001
+    to: CTX-002
+    relationship: customer_supplier
+    integration: events
+    description: >
+      CTX-001 (upstream/supplier) publishes RepositoryConnected and ReindexTriggered;
+      CTX-002 (downstream/customer) subscribes and starts an IngestionJob. CTX-001
+      sets the terms (project_id, repo_url, exclusion_rules, commit_hash) that
+      CTX-002 must honour.
+    decision: DEC-006
+
+  - from: CTX-001
+    to: CTX-006
+    relationship: open_host_service
+    integration: events
+    description: >
+      CTX-001 emits project-lifecycle events (ProjectCreated, RepositoryConnected,
+      ExclusionRulesConfigured, LLMDataPolicyConfigured) consumed by CTX-006 for
+      operational monitoring.
+    decision: DEC-009
+
+  - from: CTX-001
+    to: EXT-001
+    relationship: anticorruption_layer
+    integration: sync_api
+    description: >
+      CTX-001 calls EXT-001 at ConnectRepository time to validate the repository URL
+      and access token. An ACL translates host-specific error codes (HTTP 404, 503)
+      into domain error codes (repository_not_found, git_host_unavailable). Pattern
+      depends on DEC-001 resolution (GitHub-specific vs generic Git interface).
+    decision: DEC-001
+
+  - from: CTX-002
+    to: CTX-006
+    relationship: open_host_service
+    integration: events
+    description: >
+      CTX-002 emits structured ingestion events (IngestionJobStarted, FileIndexed,
+      FileSkipped, FileFailed, SecretDetected, IngestionJobCompleted/PartiallyFailed)
+      and per-file metrics consumed by CTX-006 for pipeline health monitoring.
+    decision: DEC-009
+
+  - from: CTX-002
+    to: EXT-001
+    relationship: anticorruption_layer
+    integration: sync_api
+    description: >
+      CTX-002 clones and fetches repository content from EXT-001 during the ingestion
+      pipeline run. An ACL isolates the pipeline from host-specific protocols and
+      authentication models (PAT vs SSH vs generic). DEC-001 determines the concrete
+      implementation scope.
+    decision: DEC-001
+
+  - from: CTX-002
+    to: EXT-003
+    relationship: conformist
+    integration: sync_api
+    description: >
+      CTX-002 calls EXT-003 (EmbeddingModelProvider) to generate dense vector
+      embeddings for each new or changed Chunk. The pipeline adopts EXT-003's
+      text-in / vector-out contract. Embedding reuse is controlled by content_hash
+      comparison (INV-007, DEC-005) to minimise cost.
+
+  - from: CTX-002
+    to: EXT-005
+    relationship: conformist
+    integration: sync_api
+    description: >
+      CTX-002 optionally persists repository snapshot archives to EXT-005
+      (S3-compatible object storage) to avoid re-cloning on incremental reindexing.
+      Absence of EXT-005 is tolerated; the pipeline falls back to live cloning from EXT-001.
+
+  - from: CTX-003
+    to: CTX-002
+    relationship: customer_supplier
+    integration: shared_db
+    description: >
+      CTX-003 reads Chunks and Embeddings produced by CTX-002 via the shared
+      PostgreSQL + pgvector database for hybrid retrieval. CTX-002 (supplier) owns
+      the Chunk schema and snapshot lifecycle; CTX-003 (customer) must adapt to it.
+      This shared_db coupling is pragmatic for the MVP single-deployment but creates
+      context cohesion risk.
+    decision: DEC-007
+
+  - from: CTX-003
+    to: CTX-004
+    relationship: customer_supplier
+    integration: sync_api
+    description: >
+      CTX-003 queries CTX-004 for relevant AgentMemory entries during context
+      assembly before calling the LLM. CTX-004 (supplier) sets the memory retrieval
+      contract; CTX-003 (customer) consumes it. Whether CTX-004 is a standalone
+      context or merged into CTX-003 is tracked in DEC-008.
+    decision: DEC-008
+
+  - from: CTX-003
+    to: CTX-006
+    relationship: open_host_service
+    integration: events
+    description: >
+      CTX-003 emits retrieval and generation telemetry (QuestionSubmitted,
+      AnswerGenerated, InsufficientEvidenceReported) and structured metrics
+      (retrieval_latency_ms, reranking_latency_ms, llm_latency_ms, token_count,
+      cost_usd, llm_model) consumed by CTX-006.
+    decision: DEC-009
+
+  - from: CTX-003
+    to: EXT-002
+    relationship: anticorruption_layer
+    integration: sync_api
+    description: >
+      CTX-003 calls EXT-002 (LLMProvider) for answer generation. An ACL enforces
+      the LLMDataPolicy (deny_external_llm blocks the call; mask_sensitive redacts
+      data before forwarding), protecting the domain from provider-specific coupling
+      and data-policy violations (CON-005).
+
+  - from: CTX-003
+    to: EXT-004
+    relationship: conformist
+    integration: sync_api
+    description: >
+      CTX-003 calls EXT-004 (RerankerModelProvider) to reorder candidate Chunks
+      within the ≤2 s NFR-004 budget. Graceful degradation to raw hybrid scores
+      when EXT-004 is unavailable (AC-035). Mandatory vs optional status tracked
+      in DEC-004.
+
+  - from: CTX-004
+    to: CTX-002
+    relationship: customer_supplier
+    integration: shared_db
+    description: >
+      CTX-004 links AgentMemory entries to source Chunks in CTX-002 via
+      source_citation references (INV-011). CTX-002 (supplier) owns the Chunk schema;
+      CTX-004 (customer) reads it for citation validation. Subject to the same
+      shared_db coupling discussed in DEC-007.
+    decision: DEC-007
+
+  - from: CTX-005
+    to: CTX-003
+    relationship: customer_supplier
+    integration: sync_api
+    description: >
+      CTX-005 drives CTX-003's Q&A pipeline to measure RAG quality: submits
+      evaluation questions, collects answers, and compares citations against
+      expected_sources. CTX-003 (supplier) exposes its standard retrieval+generation
+      interface; CTX-005 (customer) wraps it in a measurement harness.

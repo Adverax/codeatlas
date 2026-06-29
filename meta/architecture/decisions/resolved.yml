@@ -1,0 +1,77 @@
+# generated_by: forge:architect-adr-writer
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+resolved:
+  - id: DEC-001
+    resolved_by: ADR-0001
+    resolved_at: 2026-06-29
+    resolution_label: github_specific
+  - id: DEC-002
+    resolved_by: ADR-0002
+    resolved_at: 2026-06-29
+    resolution_label: attribute_only
+  - id: DEC-003
+    resolved_by: ADR-0003
+    resolved_at: 2026-06-29
+    resolution_label: fixed_enum_on_membership
+  - id: DEC-004
+    resolved_by: ADR-0004
+    resolved_at: 2026-06-29
+    resolution_label: optional_with_fallback
+  - id: DEC-005
+    resolved_by: ADR-0005
+    resolved_at: 2026-06-29
+    resolution_label: hash_chunk_text
+  - id: DEC-006
+    resolved_by: ADR-0006
+    resolved_at: 2026-06-29
+    resolution_label: async_events_customer_supplier
+  - id: DEC-007
+    resolved_by: ADR-0007
+    resolved_at: 2026-06-29
+    resolution_label: shared_db
+  - id: DEC-008
+    resolved_by: ADR-0008
+    resolved_at: 2026-06-29
+    resolution_label: standalone_context
+  - id: DEC-009
+    resolved_by: ADR-0009
+    resolved_at: 2026-06-29
+    resolution_label: shared_observability_library
+  - id: DEC-010
+    resolved_by: ADR-0010
+    resolved_at: 2026-06-29
+    resolution_label: modular_monolith
+  - id: DEC-011
+    resolved_by: ADR-0011
+    resolved_at: 2026-06-29
+    resolution_label: postgres_outbox
+  - id: DEC-012
+    resolved_by: ADR-0012
+    resolved_at: 2026-06-29
+    resolution_label: jwt_gateway_enforced
+  - id: DEC-013
+    resolved_by: ADR-0013
+    resolved_at: 2026-06-29
+    resolution_label: postgres_native_hybrid
+  - id: DEC-014
+    resolved_by: ADR-0014
+    resolved_at: 2026-06-29
+    resolution_label: established_library
+  - id: DEC-015
+    resolved_by: ADR-0015
+    resolved_at: 2026-06-29
+    resolution_label: shared_queue_competing_consumers
+  - id: DEC-016
+    resolved_by: ADR-0016
+    resolved_at: 2026-06-29
+    resolution_label: event_driven_status
+  - id: DEC-017
+    resolved_by: ADR-0017
+    resolved_at: 2026-06-29
+    resolution_label: reuse_secret_ruleset
+  - id: DEC-018
+    resolved_by: ADR-0018
+    resolved_at: 2026-06-29
+    resolution_label: db_authoritative_optional_cache

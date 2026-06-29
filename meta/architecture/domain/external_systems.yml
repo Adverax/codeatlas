@@ -1,0 +1,65 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+external_systems:
+  - id: EXT-001
+    name: GitHostProvider
+    direction: outbound
+    protocol: rest
+    description: >
+      The Git hosting service from which the system clones and fetches repository
+      content. The MVP target is GitHub (URL + personal access token), but the
+      domain should be host-agnostic to support GitLab, Bitbucket, or self-hosted
+      Gitea in future.
+    # OPEN: Should MVP be GitHub-specific or implement a generic Git-clone interface?
+    # DEC-001 tracks this. Current model uses the generic label "GitHostProvider";
+    # implementation may start GitHub-only and generalise later.
+
+  - id: EXT-002
+    name: LLMProvider
+    direction: outbound
+    protocol: rest
+    description: >
+      An OpenAI- or Anthropic-compatible large-language-model API used to generate
+      grounded answers from assembled context. The system must honour the configured
+      LLM data policy (allow/deny external provider, mask sensitive data before
+      the call). Self-hosted LLM is explicitly out of scope for MVP.
+
+  - id: EXT-003
+    name: EmbeddingModelProvider
+    direction: outbound
+    protocol: rest
+    description: >
+      A model API that converts text chunks into dense vector embeddings stored in
+      pgvector. May be the same provider as EXT-002 (e.g. OpenAI text-embedding-*)
+      or a separate service. Modelled separately because it can be swapped
+      independently and has its own cost dimension.
+
+  - id: EXT-004
+    name: RerankerModelProvider
+    direction: outbound
+    protocol: rest
+    description: >
+      A model or API that reranks retrieved chunks by relevance, freshness, file type,
+      proximity, symbol metadata, documentation quality, and reference frequency,
+      subject to the ≤2 s NFR-004 budget.
+    # OPEN: The AI stack constraint (CON-002) calls the reranker "optional", yet
+    # reranking appears as a mandatory MVP capability with an NFR-004 budget.
+    # DEC-004 tracks whether this is mandatory or optional, and which concrete
+    # implementation (cross-encoder, provider API, pgvector-only fallback) to use.
+
+  - id: EXT-005
+    name: ObjectStorage
+    direction: outbound
+    protocol: rest
+    description: >
+      An optional S3-compatible object store used to persist repository snapshot
+      archives (cloned repository content) so that reindexing does not require
+      re-cloning from the Git host. Absence of this system is tolerated; the
+      pipeline falls back to live cloning.
+
+  # NOTE: Jira, Confluence, and Slack are referenced in vision §6.5 as potential
+  # sources of project context (tickets, specs) but are explicitly out of scope
+  # for MVP per §20. No ticket-ingestion external system is modelled here.
+  # Revisit in post-MVP when issue/document integrations are scoped.

@@ -1,0 +1,75 @@
+# CARD-011: LLM data policy (allow/deny/mask)
+
+**Status:** ready
+**Priority:** P2
+**Category:** compliance
+**Estimate:** 2d
+**Revision pending:** false
+**Skill:** golang-pro
+**TDD:** —
+**Branch:** card/011-llm-data-policy
+**Worktree:** —
+**Source:** meta/architecture/handoff.md#increment-2
+**Depends on:** CARD-007
+**Review score:** —
+**Started:** —
+**Closed:** —
+**Actual:** —
+**Merge commit:** —
+**Blocked by:** —
+
+## What to implement
+
+Enforce the per-project LLM data policy (FR-020) at the point of the LLM call in the Answer Generator / LLM ACL (`internal/retrieval/generation/**.go`, COMP-021), reading the policy from the Project Config Service (`internal/projectmanagement/config/**.go`, COMP-004).
+
+Three policy modes must be enforced before any data is sent to EXT-002:
+
+1. **`allow_external_llm`** — default; LLM call proceeds normally.
+2. **`deny_external_llm`** — short-circuit: block the LLM call before any prompt is assembled, return 503 with `llm_policy_denied` (AC-058). No assembled context, no chunk data, and no user question must reach EXT-002.
+3. **`mask_sensitive_data`** — apply the same gitleaks-style secret ruleset used by the Secret Scanner (ADR-0014) to the fully assembled prompt. Any match is replaced with a placeholder (e.g. `[REDACTED_API_KEY]`) before the prompt is sent to EXT-002 (ADR-0017). The masking pass must not alter the structural layout of the prompt (Facts/Reasoning/Assumptions sections must still be present).
+
+The `deny_external_llm` check must happen before context assembly and embedding calls to avoid unnecessary work (cost and latency). The `mask_sensitive_data` pass runs after context assembly but before the EXT-002 API call.
+
+Policy changes (via `ConfigureLLMDataPolicy`) must only be permitted for users with the `owner` role or above (AC-060). Validate the policy enum on input (AC-059).
+
+## Acceptance criteria
+
+### FR-020
+
+**AC-058**
+- Given: a project with LLM data policy set to deny_external_llm
+- When: SubmitQuestion is submitted for that project
+- Then: LLM call is blocked; returns 503 with error code "llm_policy_denied"; no data sent to EXT-002
+- Test: `TestLLMDataPolicy_DenyExternalBlocksLLMCall`
+
+**AC-059**
+- Given: a ConfigureLLMDataPolicy request with policy_value="invalid_option"
+- When: it is submitted
+- Then: returns 422 with error code "invalid_policy_value"; policy unchanged
+- Test: `TestLLMDataPolicy_RejectsInvalidPolicyValue`
+
+**AC-060**
+- Given: a Developer (not CTO/EM) attempting to change the LLM data policy
+- When: they submit ConfigureLLMDataPolicy
+- Then: returns 403; LLMDataPolicyConfigured not emitted
+- Test: `TestLLMDataPolicy_DeniesNonAdminUser`
+
+### NFR-005
+
+**AC-081**
+- Given: a repository where 5 files contain various secret types
+- When: a full IngestionJob runs and completes
+- Then: 0 chunks in the database contain any secret value from those files; 0 calls to EXT-002 or EXT-003 include secret values in their payloads
+- Test: `TestSecurity_NoSecretInChunksOrLLMPayloads`
+
+## Architecture context
+
+- **FR:** FR-020
+- **NFR:** NFR-005
+- **ADR:** ADR-0017
+- **Components:** COMP-004 — Project Configuration Service, COMP-021 — Answer Generator / LLM ACL
+- **Trace:** meta/architecture/trace.yml
+
+## Worktree notes
+
+—

@@ -1,0 +1,49 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+actors:
+  - id: ACT-001
+    name: TechLeadArchitect
+    type: human
+    description: >
+      A Tech Lead or Architect who creates projects, connects repositories,
+      configures ingestion rules, triggers reindexing, runs evaluation sets,
+      asks architecture-level questions (risks, ADR rationale, module maps),
+      and monitors knowledge-base quality.
+
+  - id: ACT-002
+    name: Developer
+    type: human
+    description: >
+      A Senior or Middle Developer who asks natural-language questions about
+      code, dependencies, and business logic; reviews cited answers; and
+      navigates source evidence in the UI. Primary consumer of the retrieval
+      and answer pipeline.
+
+  - id: ACT-003
+    name: NewDeveloper
+    type: human
+    description: >
+      A new team member who uses codeatlas as an onboarding assistant:
+      requesting onboarding plans, exploring project structure, and asking
+      beginner questions without prior context of the codebase.
+
+  - id: ACT-004
+    name: CTOEngineeringManager
+    type: human
+    description: >
+      A CTO or Engineering Manager who configures LLM data policies,
+      monitors ingestion/answer observability metrics, assesses technical
+      project health, and manages security settings (e.g. secret-exclusion
+      rules and external-provider policies).
+
+  - id: ACT-005
+    name: IngestionWorker
+    type: system
+    description: >
+      A background worker process that executes ingestion pipeline steps
+      asynchronously: clone repository, detect structure, parse files,
+      chunk content, generate embeddings, build keyword index, and finalize
+      snapshots. Also responsible for running the evaluation pipeline when
+      triggered.

@@ -1,0 +1,24 @@
+# meta/kanban/config.yml
+implementation_skill: golang-pro   # backend-dominant project; fallback when signals are ambiguous
+
+tdd: false
+
+review:
+  enabled: true
+  min_score: 8
+  max_cycles: 3
+  min_improvement: 0.5
+  build_fix_attempts: 2
+  test_command: ""        # auto-detected: go build ./... && go test ./...
+  parallel: false
+
+dispatcher:
+  max_concurrent: 5
+
+done:
+  require_pr: false
+  target_branch: ""       # auto-detect (main)
+
+sizing:
+  min_estimate: 0.5d
+  max_estimate: 3d

@@ -1,0 +1,6 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+# All decisions DEC-001..018 resolved 2026-06-29 → see decisions/resolved.yml and decisions/adr/.
+open: []

@@ -1,0 +1,33 @@
+# generated_by: forge:harness — do not edit inside the managed block; edit meta/.skills.yml or run /forge:harness
+# Local dev + integration-test infrastructure for codeatlas (not prod hardening).
+# >>> forge:harness (managed) >>>
+services:
+  postgres:
+    image: pgvector/pgvector:pg16   # PostgreSQL 16 with the pgvector extension (ADR-0013)
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: codeatlas
+    ports:
+      - "5432:5432"
+    volumes:
+      - codeatlas_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d codeatlas"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine   # ingestion job queue + cache + rate-limiter (ADR-0015)
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  codeatlas_pgdata:
+# <<< forge:harness (managed) <<<

@@ -1,0 +1,125 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+aggregates:
+  - id: AGG-001
+    name: Project
+    description: >
+      The primary workspace that associates a connected Git repository with its
+      configuration (exclusion rules, LLM data policy, access permissions) and
+      tracks the indexing lifecycle. Owns the user/organization access boundary.
+    invariants:
+      - id: INV-001
+        statement: >
+          A Project in status "indexed" must have at least one IngestionJob with
+          status "completed" referencing a valid snapshot_id.
+      - id: INV-002
+        statement: >
+          A Project's repository_url must be non-empty and reachable before an
+          IngestionJob may be started for it.
+      # OPEN: organization_id is referenced here as a first-class permission dimension
+      # but there is no Organization aggregate in the model. DEC-002 tracks this.
+      # OPEN: role is referenced as a permission filter but no Role entity is defined.
+      # DEC-003 tracks this.
+
+  - id: AGG-002
+    name: IngestionJob
+    description: >
+      Tracks the lifecycle of a single ingestion pipeline run for a project:
+      from start through per-file processing to completion or failure. Records
+      per-file outcomes (indexed, skipped, failed) and the resulting snapshot
+      reference. Terminal states are immutable.
+    invariants:
+      - id: INV-003
+        statement: >
+          An IngestionJob in status "completed" or "failed" must not transition
+          to any other status (terminal state is frozen).
+      - id: INV-004
+        statement: >
+          Each file that enters a "failed" outcome must be recorded with
+          (file_path, parser, error_message, timestamp) before the job may
+          transition to "completed" or "failed".
+      - id: INV-005
+        statement: >
+          An IngestionJob in status "completed" must carry a non-null snapshot_id
+          referencing the snapshot produced by that run.
+
+  - id: AGG-003
+    name: Chunk
+    description: >
+      A parsed, embedded unit of content — a piece of source code, documentation,
+      or SQL — extracted from a project file. Carries structural metadata
+      (file path, line range, symbol name, language, chunk type) and a
+      content_hash that enables deduplication across reindexes. Must never
+      contain raw secret values.
+    invariants:
+      - id: INV-006
+        statement: >
+          A Chunk must have exactly one associated Embedding after the
+          IngestionJob that created it reaches "completed" status.
+      - id: INV-007
+        statement: >
+          Within the same (project_id, snapshot_id) two Chunks must not share
+          the same content_hash; a duplicate content_hash signals that the
+          existing Chunk and its Embedding should be reused.
+      - id: INV-008
+        statement: >
+          A Chunk must not contain raw secret values (API keys, private keys,
+          passwords, tokens, certificates). Detection of a secret in a file
+          must exclude the entire file from chunking.
+
+  - id: AGG-004
+    name: Conversation
+    description: >
+      A user Q&A session consisting of one or more question–answer turns.
+      Maintains short-term conversational context so that follow-up questions
+      remain coherent. Each answer must carry citations; the system may return
+      an explicit "insufficient evidence" response rather than fabricating facts.
+    invariants:
+      - id: INV-009
+        statement: >
+          An answer in status "answered" must carry at least one Citation
+          referencing a Chunk within the project's active snapshot.
+      - id: INV-010
+        statement: >
+          When the retrieved evidence score falls below the configured
+          sufficiency threshold, the answer must explicitly state that data
+          is insufficient and must not fabricate unconfirmed architecture or facts.
+
+  - id: AGG-005
+    name: AgentMemory
+    description: >
+      Stores stable, source-confirmed project knowledge across conversations:
+      architecture decisions, conventions, business rules, glossary terms,
+      and known risks. Entries are only persisted when source confirmation
+      is present and confidence is high; the agent must not auto-save
+      arbitrary reasoning.
+    invariants:
+      - id: INV-011
+        statement: >
+          An AgentMemory entry must not be persisted without at least one
+          source_citation linking it to an indexed Chunk or external document.
+      - id: INV-012
+        statement: >
+          An AgentMemory entry must carry memory_type, content, source,
+          and confidence fields; entries with confidence below threshold
+          must not be persisted automatically.
+
+  - id: AGG-006
+    name: EvaluationSet
+    description: >
+      A project-scoped dataset of test questions, each with expected source
+      references and expected answer facts, used to measure RAG quality.
+      An evaluation run produces metrics: retrieval precision, recall,
+      answer groundedness, citation accuracy, hallucination rate, and latency.
+    invariants:
+      - id: INV-013
+        statement: >
+          An EvaluationSet must contain at least one EvaluationQuestion
+          before a run may be started.
+      - id: INV-014
+        statement: >
+          Each EvaluationQuestion must carry at least one expected_source
+          (file path or document reference) to enable precision and citation
+          accuracy measurement.

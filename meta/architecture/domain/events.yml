@@ -1,0 +1,181 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+events:
+  - id: EVT-001
+    name: ProjectCreated
+    triggered_by: CMD-001
+    aggregate: AGG-001
+    source: [US-001]
+    payload_summary: project_id, name, owner_user_id, created_at
+
+  - id: EVT-002
+    name: RepositoryConnected
+    triggered_by: CMD-002
+    aggregate: AGG-001
+    source: [US-001]
+    payload_summary: project_id, repository_url, branch, token_ref, connected_at
+    # OPEN: repository_url may be GitHub-specific (https://github.com/...) or a generic
+    # Git URL. DEC-001 tracks whether to restrict to GitHub or support any Git host.
+
+  - id: EVT-003
+    name: ExclusionRulesConfigured
+    triggered_by: CMD-003
+    aggregate: AGG-001
+    source: [US-002]
+    payload_summary: project_id, exclusion_patterns, configured_at
+
+  - id: EVT-004
+    name: ReindexTriggered
+    triggered_by: CMD-004
+    aggregate: AGG-001
+    source: [US-014]
+    payload_summary: project_id, triggered_by_user_id, triggered_at, previous_snapshot_id
+
+  - id: EVT-005
+    name: LLMDataPolicyConfigured
+    triggered_by: CMD-005
+    aggregate: AGG-001
+    source: [US-020]
+    payload_summary: project_id, policy_allow_external_llm, policy_mask_sensitive, configured_at
+
+  - id: EVT-006
+    name: IngestionJobStarted
+    triggered_by: CMD-006
+    aggregate: AGG-002
+    source: [US-015]
+    payload_summary: job_id, project_id, commit_hash, branch, started_at, trigger_reason
+
+  - id: EVT-007
+    name: FileIndexed
+    triggered_by: CMD-007
+    aggregate: AGG-002
+    source: [US-003, US-004, US-005, US-015, US-017]
+    payload_summary: >
+      job_id, file_path, language, chunk_count, embedding_reused (bool),
+      content_hash, indexed_at
+
+  - id: EVT-008
+    name: FileSkipped
+    triggered_by: CMD-007
+    aggregate: AGG-002
+    source: [US-002, US-015, US-018]
+    payload_summary: job_id, file_path, skip_reason (excluded|secret_detected|binary|generated), skipped_at
+
+  - id: EVT-009
+    name: FileFailed
+    triggered_by: CMD-007
+    aggregate: AGG-002
+    source: [US-016]
+    payload_summary: job_id, file_path, parser, error_message, failed_at
+
+  - id: EVT-010
+    name: SecretDetected
+    triggered_by: CMD-007
+    aggregate: AGG-002
+    source: [US-018]
+    payload_summary: >
+      job_id, file_path, secret_type (api_key|private_key|password|token|certificate|env_file),
+      detected_at
+    # NOTE: payload must NOT include the secret value — only file_path and secret_type.
+    # This event always co-occurs with EVT-008 (FileSkipped, reason=secret_detected).
+
+  - id: EVT-011
+    name: IngestionJobCompleted
+    triggered_by: CMD-008
+    aggregate: AGG-002
+    source: [US-015]
+    payload_summary: >
+      job_id, project_id, snapshot_id, files_indexed, files_skipped, files_failed,
+      chunks_created, embeddings_created, embeddings_reused, completed_at
+
+  - id: EVT-012
+    name: IngestionJobPartiallyFailed
+    triggered_by: CMD-008
+    aggregate: AGG-002
+    source: [US-016]
+    payload_summary: >
+      job_id, project_id, snapshot_id, files_indexed, files_skipped, files_failed,
+      failed_file_records, completed_at
+    # Emitted when the job finishes but at least one file failed. Distinct from
+    # EVT-011 so monitoring can alert on partial failures without treating them as
+    # a full success.
+
+  - id: EVT-013
+    name: QuestionSubmitted
+    triggered_by: CMD-009
+    aggregate: AGG-004
+    source: [US-006, US-023]
+    payload_summary: conversation_id, question_id, user_id, project_id, question_text, submitted_at
+
+  - id: EVT-014
+    name: AnswerGenerated
+    triggered_by: CMD-009
+    aggregate: AGG-004
+    source: [US-006, US-007, US-012, US-013]
+    payload_summary: >
+      conversation_id, question_id, answer_text, citations (list of chunk_id + file_path +
+      line_range + symbol_name + commit_hash), facts_section, reasoning_section,
+      assumptions_section, follow_up_suggestions, llm_model, token_count, latency_ms
+
+  - id: EVT-015
+    name: InsufficientEvidenceReported
+    triggered_by: CMD-009
+    aggregate: AGG-004
+    source: [US-008]
+    payload_summary: >
+      conversation_id, question_id, reason, partial_evidence (chunks found but below threshold),
+      suggestion_for_user, reported_at
+
+  - id: EVT-016
+    name: AgentMemoryStored
+    triggered_by: CMD-010
+    aggregate: AGG-005
+    source: [US-022]
+    payload_summary: >
+      memory_id, project_id, memory_type, content, source_citations,
+      confidence, stored_at
+
+  - id: EVT-017
+    name: EvaluationQuestionAdded
+    triggered_by: CMD-011
+    aggregate: AGG-006
+    source: [US-021]
+    payload_summary: evaluation_set_id, question_id, question_text, expected_sources, expected_facts, added_at
+
+  - id: EVT-018
+    name: EvaluationStarted
+    triggered_by: CMD-012
+    aggregate: AGG-006
+    source: [US-021]
+    payload_summary: evaluation_set_id, run_id, triggered_by_user_id, question_count, started_at
+
+  - id: EVT-019
+    name: EvaluationCompleted
+    triggered_by: CMD-012
+    aggregate: AGG-006
+    source: [US-021]
+    payload_summary: >
+      evaluation_set_id, run_id, retrieval_precision, retrieval_recall,
+      answer_groundedness, citation_accuracy, hallucination_rate,
+      no_answer_accuracy, avg_latency_ms, indexing_time_ms,
+      embedding_cost_usd, completed_at
+
+  - id: EVT-020
+    name: OnboardingPlanGenerated
+    triggered_by: CMD-013
+    aggregate: AGG-004
+    source: [US-010]
+    payload_summary: >
+      conversation_id, plan_id, user_id, project_id, steps (list of: step_number,
+      title, description, citations), generated_at
+
+  - id: EVT-021
+    name: StaleChunkPruned
+    triggered_by: CMD-014
+    aggregate: AGG-003
+    source: [US-014]
+    payload_summary: >
+      project_id, snapshot_id_old, snapshot_id_new, pruned_chunk_ids,
+      pruned_count, pruned_at

@@ -1,0 +1,87 @@
+# generated_by: forge:architect-capability-mapping
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+capabilities:
+  - id: CAP-001
+    name: Project setup and configuration
+    description: >
+      Creating projects, connecting Git repositories, and configuring per-project
+      settings — file and directory exclusion rules and LLM data policy. This is
+      the entry point for Tech Leads and CTOs to onboard a repository into
+      codeatlas and to govern how the system handles its content.
+    events: [EVT-001, EVT-002, EVT-003, EVT-005]
+    commands: [CMD-001, CMD-002, CMD-003, CMD-005]
+    aggregates: [AGG-001]
+    stories: [US-001, US-002, US-020]
+    requirements: [FR-001, FR-002, FR-020]
+
+  - id: CAP-002
+    name: Repository ingestion
+    description: >
+      Running the background pipeline to clone a repository, detect file types,
+      parse and chunk source files (text-level and AST-aware), generate embeddings,
+      build the keyword index, finalise snapshots, and prune stale chunks on
+      incremental reindex. Covers secret detection and exclusion, per-file failure
+      resilience, embedding reuse for unchanged content, and incremental reindexing
+      by commit hash and content hash comparison.
+    events: [EVT-004, EVT-006, EVT-007, EVT-008, EVT-009, EVT-010, EVT-011, EVT-012, EVT-021]
+    commands: [CMD-004, CMD-006, CMD-007, CMD-008, CMD-014]
+    aggregates: [AGG-002, AGG-003]
+    stories: [US-003, US-004, US-005, US-014, US-015, US-016, US-017, US-018]
+    requirements: [FR-003, FR-004, FR-005, FR-014, FR-015, FR-016, FR-017, FR-018, NFR-001, NFR-005, NFR-006, NFR-008]
+
+  - id: CAP-003
+    name: Knowledge retrieval and Q&A
+    description: >
+      Answering natural-language questions about indexed code and documentation via
+      hybrid search (semantic vector + BM25 keyword), reranking, context assembly,
+      and LLM-powered answer generation with source citations. Covers factual
+      grounding with separate facts/reasoning/assumptions sections, insufficient-
+      evidence reporting, architectural risk analysis, onboarding plan generation,
+      short-term conversational context, permission-filtered retrieval, and
+      source-evidence viewing in the UI.
+    events: [EVT-013, EVT-014, EVT-015, EVT-020]
+    commands: [CMD-009, CMD-013]
+    aggregates: [AGG-004]
+    stories: [US-006, US-007, US-008, US-009, US-010, US-011, US-012, US-013, US-019, US-023, US-025]
+    requirements: [FR-006, FR-007, FR-008, FR-009, FR-010, FR-011, FR-012, FR-013, FR-019, FR-023, FR-025, NFR-002, NFR-003, NFR-004]
+
+  - id: CAP-004
+    name: Agent long-term memory
+    description: >
+      Storing and reusing stable, source-confirmed project knowledge across
+      conversations — architecture decisions, conventions, business rules, glossary
+      terms, and known risks — so that the agent becomes progressively more accurate
+      about a specific project over time without auto-saving unconfirmed inferences.
+    events: [EVT-016]
+    commands: [CMD-010]
+    aggregates: [AGG-005]
+    stories: [US-022]
+    requirements: [FR-022]
+
+  - id: CAP-005
+    name: RAG quality evaluation
+    description: >
+      Defining per-project evaluation datasets of test questions with expected
+      source references, and running evaluation runs that report retrieval precision,
+      recall, answer groundedness, citation accuracy, hallucination rate,
+      no-answer accuracy, average latency, indexing time, and embedding cost.
+    events: [EVT-017, EVT-018, EVT-019]
+    commands: [CMD-011, CMD-012]
+    aggregates: [AGG-006]
+    stories: [US-021]
+    requirements: [FR-021]
+
+  - id: CAP-006
+    name: Ingestion and answer observability
+    description: >
+      Logging and exposing structured metrics for all pipeline stages — ingestion
+      runs, per-file outcomes, retrieval queries, reranking, context assembly, LLM
+      calls, token usage, latency, and cost per question — so that engineering
+      managers can monitor system health, debug bad answers, and enforce
+      architectural quality boundaries (bounded-context conformance).
+    events: []
+    commands: []
+    stories: [US-024]
+    requirements: [FR-024, NFR-007, NFR-009]

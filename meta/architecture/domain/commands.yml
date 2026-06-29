@@ -1,0 +1,135 @@
+# generated_by: forge:architect-domain-extraction
+# generated_at: 2026-06-29T00:00:00Z
+# tier: large
+
+commands:
+  - id: CMD-001
+    name: CreateProject
+    actor: ACT-001
+    target_aggregate: AGG-001
+    preconditions: []
+    produces: [EVT-001]
+    source: [US-001]
+
+  - id: CMD-002
+    name: ConnectRepository
+    actor: ACT-001
+    target_aggregate: AGG-001
+    preconditions: [INV-002]
+    produces: [EVT-002]
+    source: [US-001]
+    # OPEN: "repository" here implies a GitHub URL/token per MVP spec but the domain
+    # should support any Git host. DEC-001 tracks the GitHub-specific vs generic decision.
+
+  - id: CMD-003
+    name: ConfigureExclusionRules
+    actor: ACT-001
+    target_aggregate: AGG-001
+    preconditions: []
+    produces: [EVT-003]
+    source: [US-002]
+
+  - id: CMD-004
+    name: TriggerReindex
+    actor: ACT-001
+    target_aggregate: AGG-001
+    preconditions: [INV-001]
+    produces: [EVT-004]
+    source: [US-014]
+
+  - id: CMD-005
+    name: ConfigureLLMDataPolicy
+    actor: ACT-004
+    target_aggregate: AGG-001
+    preconditions: []
+    produces: [EVT-005]
+    source: [US-020]
+
+  - id: CMD-006
+    name: StartIngestion
+    actor: ACT-005
+    target_aggregate: AGG-002
+    preconditions: [INV-002]
+    produces: [EVT-006]
+    source: [US-015]
+
+  - id: CMD-007
+    name: ProcessFile
+    actor: ACT-005
+    target_aggregate: AGG-002
+    preconditions: [INV-004]
+    produces: [EVT-007, EVT-008, EVT-009, EVT-010]
+    # EVT-007 FileIndexed on success; EVT-008 FileSkipped on exclusion;
+    # EVT-009 FileFailed on parse/embed error; EVT-010 SecretDetected if secret found.
+    # A file with secrets produces EVT-010 + EVT-008 (skip with reason=secret_detected).
+    source: [US-002, US-003, US-004, US-005, US-015, US-016, US-017, US-018]
+
+  - id: CMD-008
+    name: CompleteIngestion
+    actor: ACT-005
+    target_aggregate: AGG-002
+    preconditions: [INV-004, INV-005]
+    produces: [EVT-011, EVT-012]
+    # EVT-011 IngestionJobCompleted on full success; EVT-012 IngestionJobPartiallyFailed
+    # when at least one file failed but job reached the end.
+    source: [US-015, US-016]
+
+  - id: CMD-009
+    name: SubmitQuestion
+    actor: ACT-002
+    target_aggregate: AGG-004
+    preconditions: [INV-009, INV-010]
+    produces: [EVT-013, EVT-014, EVT-015]
+    # EVT-013 QuestionSubmitted immediately; EVT-014 AnswerGenerated on success;
+    # EVT-015 InsufficientEvidenceReported when evidence below threshold.
+    source: [US-006, US-007, US-008, US-009, US-010, US-023]
+    # Note: ACT-001 and ACT-003 also use this command; ACT-002 listed as primary actor.
+    # All authenticated project members may submit questions.
+
+  - id: CMD-010
+    name: StoreAgentMemory
+    actor: ACT-005
+    target_aggregate: AGG-005
+    preconditions: [INV-011, INV-012]
+    produces: [EVT-016]
+    source: [US-022]
+
+  - id: CMD-011
+    name: AddEvaluationQuestion
+    actor: ACT-001
+    target_aggregate: AGG-006
+    preconditions: [INV-014]
+    produces: [EVT-017]
+    source: [US-021]
+
+  - id: CMD-012
+    name: RunEvaluation
+    actor: ACT-001
+    target_aggregate: AGG-006
+    preconditions: [INV-013]
+    produces: [EVT-018, EVT-019]
+    # EVT-018 EvaluationStarted; EVT-019 EvaluationCompleted with metrics payload.
+    source: [US-021]
+
+  - id: CMD-013
+    name: RequestOnboardingPlan
+    actor: ACT-003
+    target_aggregate: AGG-004
+    preconditions: []
+    produces: [EVT-020]
+    source: [US-010]
+    # New Developer's primary action: request a structured onboarding plan.
+    # Distinct from CMD-009 (SubmitQuestion) because it always triggers the
+    # onboarding-mode retrieval path and produces a structured plan (EVT-020),
+    # not a generic AnswerGenerated.
+
+  - id: CMD-014
+    name: PruneStaleChunks
+    actor: ACT-005
+    target_aggregate: AGG-003
+    preconditions: []
+    produces: [EVT-021]
+    source: [US-014, US-017]
+    # Executed by the IngestionWorker at the end of an incremental reindex run
+    # to remove chunks from the previous snapshot that are no longer present
+    # in the new snapshot (deleted or replaced files).
