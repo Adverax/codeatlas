@@ -1,6 +1,6 @@
 # CARD-016: Platform Observability
 
-**Status:** ready
+**Status:** done
 **Priority:** P2
 **Category:** enabler
 **Estimate:** 3d
@@ -11,11 +11,11 @@
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-4
 **Depends on:** CARD-001
-**Review score:** —
-**Started:** —
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Review score:** 8.5
+**Started:** 2026-06-29T11:31:31Z
+**Closed:** 2026-06-29T12:18:12Z
+**Actual:** 0.1d
+**Merge commit:** 87ceb8f
 **Blocked by:** —
 
 ## What to implement
