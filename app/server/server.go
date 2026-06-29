@@ -65,7 +65,10 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		WriteTimeout:      cfg.HTTP.WriteTimeout,
 		IdleTimeout:       cfg.HTTP.IdleTimeout,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// BaseContext must be decoupled from the shutdown signal context so that
+		// in-flight request contexts are NOT cancelled the instant srv.Shutdown
+		// starts draining.  The drain timeout is owned by shutdownCtx below.
+		BaseContext: func(net.Listener) context.Context { return context.Background() },
 	}
 
 	serveErr := make(chan error, 1)

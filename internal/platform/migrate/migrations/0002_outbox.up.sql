@@ -1,4 +1,4 @@
--- 0001_outbox.up.sql
+-- 0002_outbox.up.sql
 -- Transactional outbox for cross-context domain events (ADR-0011).
 -- Producers insert rows in the same ACID transaction as their aggregate change;
 -- the relay polls in monotonic `id` order and marks rows delivered (never

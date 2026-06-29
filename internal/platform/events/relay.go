@@ -19,6 +19,11 @@ type Handler func(ctx context.Context, e Event) error
 // Platform Observability context (CTX-006) for telemetry fan-out (ADR-0011).
 const wildcard = "*"
 
+// failureThreshold is the number of delivery attempts at which the relay emits
+// a warning log so operators can detect permanently failing (poison) events.
+// A full dead-letter mechanism is deferred to a later card.
+const failureThreshold = 5
+
 // Store is the persistence surface the relay polls. The pgx-backed
 // implementation lives in store_pg.go; tests supply an in-memory fake.
 type Store interface {
@@ -27,8 +32,9 @@ type Store interface {
 	FetchUndelivered(ctx context.Context, limit int) ([]Event, error)
 	// MarkDelivered marks the given outbox ids delivered (not deleted).
 	MarkDelivered(ctx context.Context, ids []int64) error
-	// RecordFailure increments the delivery attempt counter for an event.
-	RecordFailure(ctx context.Context, id int64) error
+	// RecordFailure increments the delivery attempt counter for an event and
+	// returns the new counter value so callers can detect poison messages.
+	RecordFailure(ctx context.Context, id int64) (int, error)
 }
 
 // Relay polls the outbox Store and dispatches events to registered subscribers.
@@ -136,8 +142,13 @@ func (r *Relay) PollOnce(ctx context.Context) (int, error) {
 				slog.String("event_id", e.EventID),
 				slog.String("event_type", e.EventType),
 				slog.Any("error", err))
-			if rerr := r.store.RecordFailure(ctx, e.ID); rerr != nil {
+			if attempts, rerr := r.store.RecordFailure(ctx, e.ID); rerr != nil {
 				r.logger.Error("record failure", slog.Int64("id", e.ID), slog.Any("error", rerr))
+			} else if attempts >= failureThreshold {
+				r.logger.Warn("event delivery threshold exceeded; possible poison message",
+					slog.String("event_id", e.EventID),
+					slog.Int64("outbox_id", e.ID),
+					slog.Int("attempts", attempts))
 			}
 			continue
 		}

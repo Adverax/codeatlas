@@ -21,6 +21,7 @@ func TestEvent_Validate(t *testing.T) {
 	}{
 		{"valid", func(*Event) {}, false},
 		{"missing event_id", func(e *Event) { e.EventID = "" }, true},
+		{"malformed event_id", func(e *Event) { e.EventID = "not-a-uuid" }, true},
 		{"missing event_type", func(e *Event) { e.EventType = "" }, true},
 		{"missing aggregate_type", func(e *Event) { e.AggregateType = "" }, true},
 		{"missing aggregate_id", func(e *Event) { e.AggregateID = "" }, true},

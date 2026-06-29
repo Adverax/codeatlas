@@ -62,3 +62,16 @@ Implemented by golang-pro. No blockers.
 **Compose (CON-004)** — harness-managed `docker-compose.yml` (postgres/pgvector + redis) left untouched; added auto-merged `docker-compose.override.yml` with `app`/`worker`/`migrate` services + multi-stage `Dockerfile` + `.dockerignore`. `docker compose config` merge validated.
 
 **Verification** — `go build ./...`, `go vet ./...`, `go test ./...`, and `go test -race ./...` all green (unit suite needs no infra). Integration test (`test/integration`, build tag `integration`) ran green against a live pgvector container: migrate up → write event in tx → relay delivers → row marked delivered → second poll delivers 0 (idempotent). CLI `migrate up`/`down` round-trip verified live.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build ./...` + `go test ./...` PASSED (pre- and post-fix).
+- **Review cycle 1/3 — score 8.0** — crit 0, imp 1, minor 6. Important: `app/server` `BaseContext` returned the signal-cancellable ctx (defeats graceful drain). → forge:fix.
+- **Fix applied:** BaseContext → `context.Background()`; +migrate advisory lock; +UUID validation in `Event.Validate()`; +poison-message threshold warning (`RecordFailure` → `(int, error)`); corrected 0002_outbox SQL header comments.
+- **Review cycle 2/3 — score 8.0** — all 5 cycle-1 findings ✓ resolved. crit 0, imp 1 (NEW): outbox BIGSERIAL commit-visibility ordering gap.
+- **[Adversarial] dropped** the cycle-2 Important finding — REFUTED: latent, cannot manifest in CARD-001 (no producers exist; single-threaded relay holds back failed aggregates; ADR-0011 at-least-once + idempotent-consumer contract holds). Confirmed crit/imp = 0.
+- **[Deferred → CARD-004]** Per-aggregate ordering under concurrent same-aggregate producers: the first producer card must serialize same-aggregate writes (or add a visibility-aware fetch / high-watermark drain). Document the precondition in the events package when producers land.
+- **AC gate:** PASS — CON-001 + CON-004 verified with fresh evidence (live integration test green).
+- **Severity gate:** score 8.0 ≥ 8, confirmed crit/imp = 0 → success.

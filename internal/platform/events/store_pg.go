@@ -68,12 +68,15 @@ func (s *PgStore) MarkDelivered(ctx context.Context, ids []int64) error {
 	return nil
 }
 
-// RecordFailure increments the attempt counter for a failed delivery.
-func (s *PgStore) RecordFailure(ctx context.Context, id int64) error {
-	_, err := s.pool.Exec(ctx,
-		`UPDATE outbox_events SET attempts = attempts + 1 WHERE id = $1`, id)
+// RecordFailure increments the attempt counter for a failed delivery and
+// returns the new counter value so the caller can detect poison messages.
+func (s *PgStore) RecordFailure(ctx context.Context, id int64) (int, error) {
+	var attempts int
+	err := s.pool.QueryRow(ctx,
+		`UPDATE outbox_events SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts`, id,
+	).Scan(&attempts)
 	if err != nil {
-		return fmt.Errorf("record failure: %w", err)
+		return 0, fmt.Errorf("record failure: %w", err)
 	}
-	return nil
+	return attempts, nil
 }

@@ -110,7 +110,8 @@ func parseName(filename string) (version int, label, direction string, err error
 }
 
 // Up applies all migrations not yet recorded in schema_migrations, each in its
-// own transaction, in ascending version order.
+// own transaction, in ascending version order.  Concurrent invocations are
+// serialised via a PostgreSQL session advisory lock.
 func Up(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
@@ -119,38 +120,41 @@ func Up(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if _, err := pool.Exec(ctx, schemaMigrationsDDL); err != nil {
-		return fmt.Errorf("migrate: ensure schema_migrations: %w", err)
-	}
-	applied, err := appliedVersions(ctx, pool)
-	if err != nil {
-		return err
-	}
-
-	count := 0
-	for _, m := range migrations {
-		if _, done := applied[m.Version]; done {
-			continue
+	return withAdvisoryLock(ctx, pool, func() error {
+		if _, err := pool.Exec(ctx, schemaMigrationsDDL); err != nil {
+			return fmt.Errorf("migrate: ensure schema_migrations: %w", err)
 		}
-		if err := runInTx(ctx, pool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, m.Up); err != nil {
-				return fmt.Errorf("apply up: %w", err)
-			}
-			_, err := tx.Exec(ctx,
-				`INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
-				m.Version, m.Name)
+		applied, err := appliedVersions(ctx, pool)
+		if err != nil {
 			return err
-		}); err != nil {
-			return fmt.Errorf("migrate up %d_%s: %w", m.Version, m.Name, err)
 		}
-		logger.Info("migration applied", slog.Int("version", m.Version), slog.String("name", m.Name))
-		count++
-	}
-	logger.Info("migrate up complete", slog.Int("applied", count))
-	return nil
+
+		count := 0
+		for _, m := range migrations {
+			if _, done := applied[m.Version]; done {
+				continue
+			}
+			if err := runInTx(ctx, pool, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, m.Up); err != nil {
+					return fmt.Errorf("apply up: %w", err)
+				}
+				_, err := tx.Exec(ctx,
+					`INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
+					m.Version, m.Name)
+				return err
+			}); err != nil {
+				return fmt.Errorf("migrate up %d_%s: %w", m.Version, m.Name, err)
+			}
+			logger.Info("migration applied", slog.Int("version", m.Version), slog.String("name", m.Name))
+			count++
+		}
+		logger.Info("migrate up complete", slog.Int("applied", count))
+		return nil
+	})
 }
 
-// Down reverts the single most recently applied migration.
+// Down reverts the single most recently applied migration.  Concurrent
+// invocations are serialised via a PostgreSQL session advisory lock.
 func Down(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
@@ -164,36 +168,38 @@ func Down(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
 		byVersion[m.Version] = m
 	}
 
-	var version int
-	err = pool.QueryRow(ctx,
-		`SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&version)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			logger.Info("migrate down: nothing to revert")
-			return nil
+	return withAdvisoryLock(ctx, pool, func() error {
+		var version int
+		err := pool.QueryRow(ctx,
+			`SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&version)
+		if err != nil {
+			if err == pgx.ErrNoRows {
+				logger.Info("migrate down: nothing to revert")
+				return nil
+			}
+			return fmt.Errorf("migrate: read latest version: %w", err)
 		}
-		return fmt.Errorf("migrate: read latest version: %w", err)
-	}
 
-	m, ok := byVersion[version]
-	if !ok {
-		return fmt.Errorf("migrate: applied version %d has no embedded migration", version)
-	}
-	if m.Down == "" {
-		return fmt.Errorf("migrate: version %d (%s) has no down migration", m.Version, m.Name)
-	}
-
-	if err := runInTx(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, m.Down); err != nil {
-			return fmt.Errorf("apply down: %w", err)
+		m, ok := byVersion[version]
+		if !ok {
+			return fmt.Errorf("migrate: applied version %d has no embedded migration", version)
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, m.Version)
-		return err
-	}); err != nil {
-		return fmt.Errorf("migrate down %d_%s: %w", m.Version, m.Name, err)
-	}
-	logger.Info("migration reverted", slog.Int("version", m.Version), slog.String("name", m.Name))
-	return nil
+		if m.Down == "" {
+			return fmt.Errorf("migrate: version %d (%s) has no down migration", m.Version, m.Name)
+		}
+
+		if err := runInTx(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, m.Down); err != nil {
+				return fmt.Errorf("apply down: %w", err)
+			}
+			_, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, m.Version)
+			return err
+		}); err != nil {
+			return fmt.Errorf("migrate down %d_%s: %w", m.Version, m.Name, err)
+		}
+		logger.Info("migration reverted", slog.Int("version", m.Version), slog.String("name", m.Name))
+		return nil
+	})
 }
 
 func appliedVersions(ctx context.Context, pool *pgxpool.Pool) (map[int]struct{}, error) {
@@ -212,6 +218,31 @@ func appliedVersions(ctx context.Context, pool *pgxpool.Pool) (map[int]struct{},
 		applied[v] = struct{}{}
 	}
 	return applied, rows.Err()
+}
+
+// migrateLockKey is a fixed PostgreSQL session advisory lock key that serialises
+// concurrent migrate up/down invocations (two processes racing on version PK).
+const migrateLockKey int64 = 5432109876
+
+// withAdvisoryLock acquires pg_advisory_lock on a dedicated connection (so the
+// session-level lock is tied to that connection for the full duration), calls fn,
+// then releases the lock.  The unlock always uses context.Background() so it
+// succeeds even if the caller context was cancelled during fn.
+func withAdvisoryLock(ctx context.Context, pool *pgxpool.Pool, fn func() error) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate: acquire connection for advisory lock: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrateLockKey); err != nil {
+		return fmt.Errorf("migrate: pg_advisory_lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockKey)
+	}()
+
+	return fn()
 }
 
 func runInTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) (err error) {

@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Event is a domain event flowing through the outbox. Identity and correlation
@@ -47,6 +49,9 @@ type Event struct {
 func (e Event) Validate() error {
 	if e.EventID == "" {
 		return fmt.Errorf("events: event_id is required")
+	}
+	if _, err := uuid.Parse(e.EventID); err != nil {
+		return fmt.Errorf("events: event_id must be a valid UUID: %w", err)
 	}
 	if e.EventType == "" {
 		return fmt.Errorf("events: event_type is required")

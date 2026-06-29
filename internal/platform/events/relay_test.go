@@ -53,11 +53,11 @@ func (f *fakeStore) MarkDelivered(_ context.Context, ids []int64) error {
 	return nil
 }
 
-func (f *fakeStore) RecordFailure(_ context.Context, id int64) error {
+func (f *fakeStore) RecordFailure(_ context.Context, id int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failures[id]++
-	return nil
+	return f.failures[id], nil
 }
 
 func quietLogger() *slog.Logger {

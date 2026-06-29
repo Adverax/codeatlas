@@ -1,0 +1,158 @@
+version: 1
+generated_at: "2026-06-29T09:57:43Z"
+target: "card/001-platform-foundation (CARD-001)"
+overall_score: 8.0
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/platform/events/"
+    - "internal/platform/migrate/"
+    - "internal/platform/config/"
+    - "internal/platform/postgres/postgres.go"
+    - "internal/platform/redisclient/redis.go"
+    - "app/server/server.go"
+    - "app/worker/worker.go"
+    - "cmd/codeatlas/main.go"
+    - "test/integration/platform_integration_test.go"
+  not_reached: []
+  confidence: high
+
+metrics:
+  diff: { files: 33, added: 2169, removed: 1 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+
+root_causes:
+  - id: RC-1
+    title: "Graceful-shutdown drain semantics incomplete in the foundation HTTP pattern"
+    finding_ids: [F-001, F-005]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: app/server/server.go
+    line: 68
+    title: "BaseContext returns the signal-cancelled ctx, cancelling in-flight requests on shutdown"
+    description: |
+      server.Run passes the signal.NotifyContext ctx into http.Server.BaseContext.
+      Every request context derives from it, so on SIGINT/SIGTERM all in-flight
+      request contexts are cancelled at the same instant srv.Shutdown begins
+      draining — handlers that respect r.Context() abort mid-flight, defeating the
+      graceful drain the card claims. Only health endpoints exist today, but every
+      later card inherits this pattern.
+    suggestion: |
+      Return a context not tied to the shutdown signal (e.g. context.Background())
+      from BaseContext; let srv.Shutdown(shutdownCtx) own the drain window.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/platform/events/store_pg.go
+    line: 72
+    title: "attempts is write-only; no max-attempts / dead-letter, head-of-line stall risk"
+    description: |
+      RecordFailure increments attempts but nothing ever reads it. A permanently
+      failing (poison) event at a low id is always returned first by the partial
+      index; once the number of stuck events reaches batchSize the relay fetches
+      only poison and delivers nothing — the whole bus stalls with no alert.
+    suggestion: |
+      Track a dead-letter threshold on attempts (skip/park after N) in a later card;
+      for now add a metric/log when attempts crosses a threshold.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/platform/events/relay.go
+    line: 158
+    title: "Events with no matching subscriber are marked delivered (silently dropped)"
+    description: |
+      dispatch returns nil when handlersFor is empty, so an event whose subscriber
+      was not registered before Run is marked delivered and effectively lost. Safe
+      today only because worker.go always registers the wildcard subscriber.
+    suggestion: |
+      Document the contract loudly, or treat zero-handler events as undelivered
+      until a subscriber exists / a known no-op registry confirms intentional drop.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/platform/migrate/migrate.go
+    line: 122
+    title: "No advisory lock around migrate Up; concurrent runners race"
+    description: |
+      Up reads schema_migrations then applies; two concurrent `migrate up`
+      processes both attempt the same version and the second INSERT (version PK)
+      fails. Compose serialises via the one-shot migrate service, but production
+      rollouts may not.
+    suggestion: |
+      Wrap Up/Down in pg_advisory_lock(<const>) so only one runner migrates at a time.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: gap
+    file: app/server/server.go
+    line: 85
+    title: "Readiness flipped false then immediate Shutdown; no LB propagation delay"
+    description: |
+      ready.Store(false) is followed immediately by srv.Shutdown. A load balancer
+      has no window to observe /readyz failing before connections are drained.
+    suggestion: |
+      Add a short configurable delay between flipping readiness and starting drain.
+    confidence: medium
+    source: static
+    root_cause: RC-1
+    status: open
+  - id: F-006
+    severity: low
+    category: tech-debt
+    type: question
+    file: internal/platform/migrate/migrations/0002_outbox.up.sql
+    line: 1
+    title: "Header comment says 0001_outbox in the 0002 up and down files"
+    description: |
+      Copy-paste: 0002_outbox.up.sql and 0002_outbox.down.sql both begin with a
+      `-- 0001_outbox...` header, misleading future readers.
+    suggestion: "Fix the header comments to 0002_outbox."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-007
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/platform/events/event.go
+    line: 47
+    title: "event_id column is UUID but Event.EventID validated only as non-empty"
+    description: |
+      Validate accepts any non-empty EventID, but the outbox event_id column is
+      UUID; a non-UUID id fails at insert time rather than at validation.
+    suggestion: "Validate UUID format in Event.Validate, or relax the column to TEXT."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
