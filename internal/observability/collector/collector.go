@@ -41,6 +41,7 @@ type Collector struct {
 	// Ingestion (CTX-002) metrics.
 	jobsStarted       *metrics.Counter
 	jobsCompleted     *metrics.Counter
+	jobsFailed        *metrics.Counter
 	filesIndexed      *metrics.Counter
 	filesSkipped      *metrics.Counter
 	filesFailed       *metrics.Counter
@@ -70,6 +71,7 @@ func New(logger *slog.Logger, reg *metrics.Registry) *Collector {
 
 	c.jobsStarted = reg.NewCounter("ingestion_jobs_started_total", "Ingestion jobs started.", labelNames...)
 	c.jobsCompleted = reg.NewCounter("ingestion_jobs_completed_total", "Ingestion jobs completed.", labelNames...)
+	c.jobsFailed = reg.NewCounter("ingestion_jobs_failed_total", "Ingestion jobs that hard-failed.", labelNames...)
 	c.filesIndexed = reg.NewCounter("ingestion_files_indexed_total", "Files successfully indexed.", labelNames...)
 	c.filesSkipped = reg.NewCounter("ingestion_files_skipped_total", "Files skipped during ingestion.", labelNames...)
 	c.filesFailed = reg.NewCounter("ingestion_files_failed_total", "Files that failed indexing.", labelNames...)
@@ -162,6 +164,18 @@ func (c *Collector) FileFailed(ctx context.Context, projectID, path, reason stri
 		slog.String("context", ctxIngestion),
 		slog.String("project_id", projectID),
 		slog.String("path", path),
+		slog.String("reason", reason))
+}
+
+// IngestionJobFailed records a job-level hard failure (e.g. the clone failed
+// before any file ran; AC-045). It is distinct from the per-file FileFailed
+// counter so hard failures are independently observable.
+func (c *Collector) IngestionJobFailed(ctx context.Context, projectID, jobID, reason string) {
+	c.jobsFailed.Inc(projectID, ctxIngestion)
+	c.log.LogAttrs(ctx, slog.LevelError, "ingestion_job_failed",
+		slog.String("context", ctxIngestion),
+		slog.String("project_id", projectID),
+		slog.String("job_id", jobID),
 		slog.String("reason", reason))
 }
 

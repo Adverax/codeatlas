@@ -86,12 +86,18 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 	if err != nil {
 		w.logger.Error("job processing failed; requeueing",
 			slog.String("job_id", claim.JobID), slog.Any("error", err))
-		if nerr := w.queue.Nack(context.WithoutCancel(ctx), claim); nerr != nil {
+		// WithoutCancel so the nack still runs after ctx is cancelled (shutdown),
+		// but WithTimeout bounds it so an unresponsive Redis cannot hang the drain.
+		nackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if nerr := w.queue.Nack(nackCtx, claim); nerr != nil {
 			w.logger.Error("nack failed", slog.String("job_id", claim.JobID), slog.Any("error", nerr))
 		}
 		return
 	}
-	if aerr := w.queue.Ack(context.WithoutCancel(ctx), claim); aerr != nil {
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if aerr := w.queue.Ack(ackCtx, claim); aerr != nil {
 		w.logger.Error("ack failed", slog.String("job_id", claim.JobID), slog.Any("error", aerr))
 	}
 }

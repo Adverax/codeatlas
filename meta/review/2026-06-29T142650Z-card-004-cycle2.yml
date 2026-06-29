@@ -71,7 +71,8 @@ findings:
     confidence: high
     source: static
     root_cause: RC-1
-    status: open
+    status: fixed
+    fixed_in: null
   - id: F-002
     severity: medium
     category: compliance
@@ -95,7 +96,8 @@ findings:
     confidence: high
     source: static
     root_cause: null
-    status: open
+    status: fixed
+    fixed_in: null
   - id: F-003
     severity: medium
     category: tech-debt
@@ -115,7 +117,8 @@ findings:
     confidence: high
     source: static
     root_cause: null
-    status: open
+    status: fixed
+    fixed_in: null
   - id: F-004
     severity: low
     category: tech-debt
@@ -138,7 +141,8 @@ findings:
     confidence: high
     source: static
     root_cause: RC-1
-    status: open
+    status: fixed
+    fixed_in: null
   - id: F-005
     severity: low
     category: ops
@@ -156,7 +160,8 @@ findings:
     confidence: high
     source: static
     root_cause: null
-    status: open
+    status: fixed
+    fixed_in: null
   - id: F-006
     severity: low
     category: tech-debt
@@ -173,4 +178,5 @@ findings:
     confidence: medium
     source: static
     root_cause: null
-    status: open
+    status: fixed
+    fixed_in: null

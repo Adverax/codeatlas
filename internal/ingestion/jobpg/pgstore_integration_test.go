@@ -74,7 +74,7 @@ func TestIntegration_CreateJob_IdempotentAndStartOutboxSameTx(t *testing.T) {
 	}
 	b := ingevents.NewBuilder(j.ID(), triggerID)
 	started, _ := b.JobStarted(ingevents.JobStartedPayload{JobID: j.ID(), ProjectID: projectID})
-	if err := store.StartJob(ctx, &j, started); err != nil {
+	if _, err := store.StartJob(ctx, &j, started); err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
 
@@ -117,7 +117,7 @@ func TestIntegration_StateGuardsRejectLostClaim(t *testing.T) {
 	}
 	b := ingevents.NewBuilder(j.ID(), triggerID)
 	started, _ := b.JobStarted(ingevents.JobStartedPayload{JobID: j.ID(), ProjectID: projectID})
-	if err := store.StartJob(ctx, &j, started); err != nil {
+	if _, err := store.StartJob(ctx, &j, started); err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
 	snapID, err := store.CreateSnapshot(ctx, projectID, jobID, "commitsha")
@@ -188,7 +188,7 @@ func TestIntegration_SaveOutcomeUniquePerFile(t *testing.T) {
 	}
 	b := ingevents.NewBuilder(j.ID(), triggerID)
 	started, _ := b.JobStarted(ingevents.JobStartedPayload{JobID: j.ID(), ProjectID: projectID})
-	if err := store.StartJob(ctx, &j, started); err != nil {
+	if _, err := store.StartJob(ctx, &j, started); err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
 

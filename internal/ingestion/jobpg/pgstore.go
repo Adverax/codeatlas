@@ -108,26 +108,55 @@ func (s *Store) LoadJob(ctx context.Context, jobID string) (*job.IngestionJob, e
 	return &j, nil
 }
 
-// StartJob persists the running transition and the JobStarted event atomically.
-// The UPDATE is guarded so it only fires while the job is still pending/running
-// (running tolerates a crash-recovery re-entry by the new owner). A zero-row
-// result means the job already reached a terminal state under another worker —
-// reported as job.ErrLostClaim so the orchestrator aborts without emitting the
-// event (the DB row is the single-writer authority; ADR-0011).
-func (s *Store) StartJob(ctx context.Context, j *job.IngestionJob, started platformevents.Event) error {
-	return s.withinTx(ctx, func(tx pgx.Tx) error {
+// StartJob persists the running transition and writes the JobStarted event in the
+// SAME transaction (ADR-0011) — but EXACTLY ONCE, only on a real pending→running
+// transition. The UPDATE is guarded on status='pending', so the JobStarted event
+// (and the started-metric increment the orchestrator gates on the returned flag)
+// is emitted once across the whole lifecycle even on the crash-recovery path.
+//
+// It returns (started, err):
+//   - started=true: a pending row was moved to running and the event was written.
+//   - started=false, err=nil: the job was already running — a janitor-reclaim
+//     re-entry by the new owner. This is a RESUME: the original run already emitted
+//     job_started and persisted its commit_hash, so we neither re-emit the event
+//     nor overwrite commit_hash (keeping the DB row and the single job_started
+//     payload consistent).
+//   - err=job.ErrLostClaim: the job is already terminal (taken over by another
+//     worker); no event is written and the orchestrator aborts.
+func (s *Store) StartJob(ctx context.Context, j *job.IngestionJob, started platformevents.Event) (bool, error) {
+	var fresh bool
+	err := s.withinTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
-			`UPDATE ingestion_jobs SET status=$2, commit_hash=$3, started_at=$4
-			 WHERE id=$1 AND status IN ('pending', 'running')`,
-			j.ID(), string(j.Status()), j.CommitHash(), j.StartedAt())
+			`UPDATE ingestion_jobs SET status='running', commit_hash=$2, started_at=$3
+			 WHERE id=$1 AND status='pending'`,
+			j.ID(), j.CommitHash(), j.StartedAt())
 		if err != nil {
 			return fmt.Errorf("jobpg: update start: %w", err)
 		}
-		if tag.RowsAffected() == 0 {
-			return job.ErrLostClaim
+		if tag.RowsAffected() == 1 {
+			// Real pending→running transition: emit job_started exactly once.
+			fresh = true
+			return platformevents.Write(ctx, tx, started)
 		}
-		return platformevents.Write(ctx, tx, started)
+		// No pending row matched: either a reclaim re-entry (already running) or a
+		// terminal takeover by another worker. Inspect the current status to decide.
+		var status string
+		if err := tx.QueryRow(ctx,
+			`SELECT status FROM ingestion_jobs WHERE id=$1`, j.ID()).Scan(&status); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return job.ErrJobNotFound
+			}
+			return fmt.Errorf("jobpg: check start status: %w", err)
+		}
+		if status == string(job.StatusRunning) {
+			return nil // resume: job_started already emitted by the original run
+		}
+		return job.ErrLostClaim
 	})
+	if err != nil {
+		return false, err
+	}
+	return fresh, nil
 }
 
 const insertOutcomeSQL = `

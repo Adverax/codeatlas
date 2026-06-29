@@ -138,6 +138,72 @@ func TestIntegration_Queue_JanitorReclaimsHardCrashedWorker(t *testing.T) {
 	}
 }
 
+// TestIntegration_Queue_OwnerFencePreventsStaleClobber (F-004): after a janitor
+// reclaim + re-claim by a different worker, the ORIGINAL (stale) worker's Ack and
+// Heartbeat must be no-ops — owner-fenced — so they neither clear the new owner's
+// processing/owner tracking nor extend the new owner's deadline.
+func TestIntegration_Queue_OwnerFencePreventsStaleClobber(t *testing.T) {
+	rdb, ctx := connect(t)
+	q := queue.New(rdb, queue.Options{Visibility: 200 * time.Millisecond, PollBlock: time.Second})
+
+	if err := q.Enqueue(ctx, "job-D"); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	cA, err := q.Claim(ctx, "worker-A")
+	if err != nil {
+		t.Fatalf("claim A: %v", err)
+	}
+
+	// Worker A "crashes": its claim lapses and the janitor reclaims it.
+	time.Sleep(300 * time.Millisecond)
+	if n, err := q.ReclaimExpired(ctx, time.Now()); err != nil || n != 1 {
+		t.Fatalf("reclaim n=%d err=%v, want 1/nil", n, err)
+	}
+	// Worker B re-claims the same job: it is now the rightful owner.
+	cB, err := q.Claim(ctx, "worker-B")
+	if err != nil || cB.JobID != "job-D" {
+		t.Fatalf("claim B = %+v err=%v, want job-D", cB, err)
+	}
+
+	// Stale worker A now Acks. Owner-fenced → must NOT remove B's tracking.
+	if err := q.Ack(ctx, cA); err != nil {
+		t.Fatalf("stale ack: %v", err)
+	}
+	owner, err := rdb.HGet(ctx, "ingestion:jobs:owners", "job-D").Result()
+	if err != nil || owner != "worker-B" {
+		t.Fatalf("after stale A ack owner=%q err=%v, want worker-B (fence must protect B)", owner, err)
+	}
+	before, err := rdb.ZScore(ctx, "ingestion:jobs:processing", "job-D").Result()
+	if err != nil {
+		t.Fatalf("after stale ack B's processing entry is gone: %v (fence failed)", err)
+	}
+
+	// Stale worker A heartbeats. Owner-fenced → must NOT extend B's deadline.
+	if err := q.Heartbeat(ctx, cA); err != nil {
+		t.Fatalf("stale heartbeat: %v", err)
+	}
+	after, err := rdb.ZScore(ctx, "ingestion:jobs:processing", "job-D").Result()
+	if err != nil {
+		t.Fatalf("zscore after stale heartbeat: %v", err)
+	}
+	if before != after {
+		t.Errorf("stale heartbeat changed B's deadline %v -> %v (fence failed)", before, after)
+	}
+
+	// B's own Heartbeat DOES extend its deadline (fence allows the true owner).
+	if err := q.Heartbeat(ctx, cB); err != nil {
+		t.Fatalf("owner heartbeat: %v", err)
+	}
+
+	// B drains its own claim cleanly.
+	if err := q.Ack(ctx, cB); err != nil {
+		t.Fatalf("B ack: %v", err)
+	}
+	if n, err := q.ReclaimExpired(ctx, time.Now().Add(time.Hour)); err != nil || n != 0 {
+		t.Fatalf("post-ack reclaim n=%d err=%v, want 0/nil", n, err)
+	}
+}
+
 // TestIntegration_Queue_HeartbeatPreventsReclaim verifies a worker that keeps
 // heartbeating retains its claim across what would otherwise be the visibility
 // deadline, so the janitor does not steal an in-progress job.

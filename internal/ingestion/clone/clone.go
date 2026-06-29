@@ -2,10 +2,13 @@
 //
 // It performs READ-ONLY clones of a target repository over HTTPS into a temporary
 // workspace, using a credential resolved from the platform credential seam. The
-// token is supplied OUT OF BAND via a per-invocation `git -c http.extraHeader`
-// AUTHORIZATION header (NFR-005): it is never embedded in the clone URL or remote,
-// so git never persists it to the workspace's .git/config and a PAT never lands on
-// disk. This is CTX-002's own git access, distinct from CTX-001's metadata ACL —
+// token is supplied OUT OF BAND via the child git process's ENVIRONMENT
+// (GIT_CONFIG_COUNT/KEY/VALUE carrying an http.extraHeader AUTHORIZATION header,
+// NFR-005): it is never embedded in the clone URL or remote, never written to the
+// workspace's .git/config, and — crucially — never placed on the command line, so
+// it appears neither on disk nor in world-readable /proc/<pid>/cmdline / ps. A PAT
+// therefore never lands anywhere a co-tenant process can read it. This is CTX-002's
+// own git access, distinct from CTX-001's metadata ACL —
 // the two contexts do not share git code (NFR-007). The Git ACL is enforced by
 // construction: only `clone` (a read operation) is ever invoked; nothing here
 // pushes or writes back to the remote.
@@ -105,7 +108,8 @@ func NewGitCloner(opts Options) *GitCloner {
 // Clone shallow-clones spec into a fresh temp workspace and resolves HEAD. It
 // retries transient failures with backoff+jitter, aborting immediately on
 // context cancellation. The token is supplied to the git process out of band (an
-// in-memory http.extraHeader) and never appears in the workspace on disk nor in
+// http.extraHeader passed through the child process environment, never argv) and
+// never appears in the workspace on disk, in the process command line, nor in
 // returned errors.
 func (g *GitCloner) Clone(ctx context.Context, spec Spec) (Workspace, error) {
 	if err := validateRepoURL(spec.RepositoryURL); err != nil {
@@ -142,22 +146,11 @@ func (g *GitCloner) attempt(ctx context.Context, repoURL, branch, token string) 
 	cctx, cancel := context.WithTimeout(ctx, g.opts.Timeout)
 	defer cancel()
 
-	// `-c` is a TOP-LEVEL git flag (before the subcommand): the config applies to
-	// this invocation ONLY and is NOT written to the cloned repo's .git/config, so
-	// the PAT never persists on disk. (`git clone --config` WOULD persist it — we
-	// deliberately do not use that.)
-	args := []string{}
-	if token != "" {
-		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-		args = append(args, "-c", "http.extraHeader=AUTHORIZATION: basic "+auth)
-	}
-	args = append(args, "clone", "--depth", "1", "--single-branch")
-	if branch != "" {
-		args = append(args, "--branch", branch)
-	}
-	args = append(args, repoURL, dir)
-
-	if err := runGit(cctx, "", args...); err != nil {
+	// The credential travels via authEnv (child process environment), NOT argv:
+	// nothing secret reaches the command line, so /proc/<pid>/cmdline and `ps`
+	// never expose the PAT. A top-level GIT_CONFIG_* http.extraHeader is also not
+	// written to the cloned repo's .git/config, so it never persists on disk.
+	if err := runGit(cctx, "", "git clone", authEnv(token), cloneArgs(repoURL, branch, dir)...); err != nil {
 		_ = os.RemoveAll(dir)
 		return Workspace{}, redact(err, token)
 	}
@@ -168,6 +161,17 @@ func (g *GitCloner) attempt(ctx context.Context, repoURL, branch, token string) 
 		return Workspace{}, err
 	}
 	return Workspace{Dir: dir, CommitHash: commit}, nil
+}
+
+// cloneArgs builds the git clone argv. It deliberately carries NO credential: the
+// auth header travels via authEnv (the child environment), so the token can never
+// appear on the command line.
+func cloneArgs(repoURL, branch, dir string) []string {
+	args := []string{"clone", "--depth", "1", "--single-branch"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	return append(args, repoURL, dir)
 }
 
 func (g *GitCloner) backoff(ctx context.Context, attempt int) error {
@@ -185,28 +189,33 @@ func (g *GitCloner) backoff(ctx context.Context, attempt int) error {
 }
 
 func headCommit(ctx context.Context, dir string) (string, error) {
-	out, err := output(ctx, dir, "rev-parse", "HEAD")
+	out, err := output(ctx, dir, "git rev-parse", "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("clone: resolve HEAD: %w", err)
 	}
 	return strings.TrimSpace(out), nil
 }
 
-func runGit(ctx context.Context, dir string, args ...string) error {
+// runGit runs git with the given args, labelling wrapped errors with label (the
+// human-readable operation, e.g. "git clone") rather than args[0] — which would
+// otherwise read "git: …" now that no credential flag prefixes the subcommand.
+// extraEnv carries per-invocation config (e.g. the auth header from authEnv) via
+// the child environment so it never appears on the command line.
+func runGit(ctx context.Context, dir, label string, extraEnv []string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = gitEnv()
+	cmd.Env = append(gitEnv(), extraEnv...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("%s: %w: %s", label, err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }
 
-func output(ctx context.Context, dir string, args ...string) (string, error) {
+func output(ctx context.Context, dir, label string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -214,7 +223,7 @@ func output(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.Env = gitEnv()
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w", args[0], err)
+		return "", fmt.Errorf("%s: %w", label, err)
 	}
 	return string(out), nil
 }
@@ -227,6 +236,23 @@ func gitEnv() []string {
 		"GIT_ASKPASS=true",
 		"GCM_INTERACTIVE=never",
 	)
+}
+
+// authEnv returns the per-process git config env that carries the credential as an
+// http.extraHeader WITHOUT placing it on the command line. Per-pid environment is
+// not world-readable (unlike /proc/<pid>/cmdline), and a top-level GIT_CONFIG_*
+// value is not written to the cloned repo's .git/config, so the PAT lands neither
+// in argv nor on disk (NFR-005). Returns nil for an empty token (public repo).
+func authEnv(token string) []string {
+	if token == "" {
+		return nil
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + auth,
+	}
 }
 
 // validateRepoURL requires an https clone URL: a token (carried in the

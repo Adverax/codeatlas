@@ -12,6 +12,7 @@ import (
 	"github.com/adverax/codeatlas/internal/ingestion/clone"
 	ingevents "github.com/adverax/codeatlas/internal/ingestion/events"
 	"github.com/adverax/codeatlas/internal/ingestion/job"
+	"github.com/adverax/codeatlas/internal/observability/collector"
 	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 )
 
@@ -78,9 +79,9 @@ type lostClaimStore struct {
 	failComplete bool
 }
 
-func (l *lostClaimStore) StartJob(ctx context.Context, j *job.IngestionJob, e platformevents.Event) error {
+func (l *lostClaimStore) StartJob(ctx context.Context, j *job.IngestionJob, e platformevents.Event) (bool, error) {
 	if l.failStart {
-		return job.ErrLostClaim
+		return false, job.ErrLostClaim
 	}
 	return l.memStore.StartJob(ctx, j, e)
 }
@@ -140,6 +141,106 @@ func TestIngestion_LostClaimOnCompleteAbortsSilently(t *testing.T) {
 	}
 	if got := len(mem.eventsOfType(ingevents.TypeIngestionJobCompleted)); got != 0 {
 		t.Errorf("JobCompleted events = %d, want 0 (claim lost at completion)", got)
+	}
+}
+
+// TestIngestion_ReclaimedRunningJobEmitsExactlyOneJobStarted is the crash-recovery
+// re-entry regression (F-001): after a janitor reclaim the new owner re-runs the
+// pipeline against an already-'running' job. j.Start() is a no-op on a running job
+// and StartJob must treat the re-entry as a RESUME — so across the WHOLE lifecycle
+// exactly one ingestion.job_started event is emitted (no duplicate on the primary
+// recovery path), and the started observer fires only on the fresh start.
+func TestIngestion_ReclaimedRunningJobEmitsExactlyOneJobStarted(t *testing.T) {
+	mem := newMemStore()
+	id := seedJob(mem, "job-1", "p1", "trig-1")
+	cloner := &fakeCloner{files: map[string]string{"main.go": "package main\n"}}
+	obs := &countingObserver{}
+	orch := job.NewOrchestrator(job.Deps{
+		Store:       mem,
+		Cloner:      cloner,
+		Credentials: staticCreds{},
+		Exclusions:  mem,
+		Connections: mem,
+		Indexer:     job.NopIndexer{},
+		Snapshots:   mem,
+		Observer:    obs,
+	})
+
+	// Run #1: a fresh pending job — emits job_started once, then we simulate a
+	// crash by leaving the job 'running' (re-seed it to running for run #2 the way
+	// a janitor reclaim would: the row is running, job_started already emitted).
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run #1: %v", err)
+	}
+
+	// Reset the in-memory job to 'running' (as a reclaim leaves it) WITHOUT clearing
+	// startedJobs — modelling: the original run persisted running + emitted
+	// job_started, then the worker crashed before completing.
+	mem.mu.Lock()
+	rehydrated := job.Rehydrate(job.RehydrateParams{
+		ID: "job-1", ProjectID: "p1", TriggerEventID: "trig-1",
+		TriggerReason: job.TriggerRepositoryConnected,
+		RepositoryURL: "https://example.com/p1.git",
+		CommitHash:    "deadbeefcafe", Status: job.StatusRunning,
+	})
+	mem.jobs["job-1"] = &rehydrated
+	mem.mu.Unlock()
+
+	// Run #2: the reclaim re-entry. StartJob sees an already-started job → RESUME.
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run #2 (reclaim re-entry): %v", err)
+	}
+
+	if got := len(mem.eventsOfType(ingevents.TypeIngestionJobStarted)); got != 1 {
+		t.Errorf("job_started events across lifecycle = %d, want exactly 1", got)
+	}
+	if obs.started != 1 {
+		t.Errorf("IngestionJobStarted observer fired %d times, want 1 (resume must not re-increment)", obs.started)
+	}
+}
+
+// countingObserver counts IngestionJobStarted/Failed calls for assertions.
+type countingObserver struct {
+	started int
+	failed  int
+}
+
+func (o *countingObserver) IngestionJobStarted(context.Context, string, string) { o.started++ }
+func (o *countingObserver) FileIndexed(context.Context, string, string)         {}
+func (o *countingObserver) FileSkipped(context.Context, string, string, string) {}
+func (o *countingObserver) FileFailed(context.Context, string, string, string)  {}
+func (o *countingObserver) IngestionJobFailed(context.Context, string, string, string) {
+	o.failed++
+}
+func (o *countingObserver) IngestionJobCompleted(context.Context, string, collector.IngestionResult) {
+}
+func (o *countingObserver) IngestionJobPartiallyFailed(context.Context, string, collector.IngestionResult) {
+}
+
+// TestIngestion_HardFailUsesJobFailedObserver (F-005): a hard failure (clone
+// failed) records the dedicated IngestionJobFailed observer metric, NOT the
+// per-file FileFailed metric with an empty path.
+func TestIngestion_HardFailUsesJobFailedObserver(t *testing.T) {
+	mem := newMemStore()
+	id := seedJob(mem, "job-1", "p1", "trig-1")
+	cloner := &fakeCloner{err: fmt.Errorf("clone: repository unreachable")}
+	obs := &countingObserver{}
+	orch := job.NewOrchestrator(job.Deps{
+		Store:       mem,
+		Cloner:      cloner,
+		Credentials: staticCreds{},
+		Exclusions:  mem,
+		Connections: mem,
+		Indexer:     job.NopIndexer{},
+		Snapshots:   mem,
+		Observer:    obs,
+	})
+
+	if err := orch.Run(context.Background(), id); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if obs.failed != 1 {
+		t.Errorf("IngestionJobFailed observer fired %d times, want 1", obs.failed)
 	}
 }
 

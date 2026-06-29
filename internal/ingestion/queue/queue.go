@@ -72,6 +72,44 @@ redis.call('LPUSH', KEYS[4], ARGV[2])
 return 1
 `)
 
+// ackScript clears a claim's tracking ONLY if this worker still owns it (owner
+// fence). After a janitor reclaim + re-claim by another worker the owner entry no
+// longer points at this worker, so a stale Ack becomes a no-op instead of ZREMing
+// the NEW owner's processing entry. A missing owner (already cleared) is also a
+// no-op, keeping Ack idempotent.
+// KEYS: 1=processing 2=owners 3=known  ARGV: 1=jobID 2=worker
+var ackScript = redis.NewScript(`
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('SREM', KEYS[3], ARGV[1])
+return 1
+`)
+
+// nackScript re-queues a claim to pending ONLY if this worker still owns it (owner
+// fence). If the janitor already reclaimed it (owner cleared) or another worker
+// re-claimed it (owner changed), the stale Nack is a no-op — so it can neither
+// double-push to pending nor clobber the new owner's tracking.
+// KEYS: 1=processing 2=owners 3=known 4=pending  ARGV: 1=jobID 2=worker
+var nackScript = redis.NewScript(`
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('SREM', KEYS[3], ARGV[1])
+redis.call('LPUSH', KEYS[4], ARGV[1])
+return 1
+`)
+
+// heartbeatScript extends a claim deadline ONLY if this worker still owns it
+// (owner fence) AND the processing entry still exists (XX). A stale worker can no
+// longer extend the NEW owner's deadline after a reclaim+re-claim.
+// KEYS: 1=owners 2=processing  ARGV: 1=jobID 2=worker 3=deadline(ms)
+var heartbeatScript = redis.NewScript(`
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('ZADD', KEYS[2], 'XX', ARGV[3], ARGV[1])
+return 1
+`)
+
 // Claim is a job a worker has taken ownership of. The worker must Heartbeat to
 // retain the claim and Ack (success) or Nack (retryable failure) when done.
 type Claim struct {
@@ -175,25 +213,25 @@ func (q *RedisQueue) Claim(ctx context.Context, worker string) (Claim, error) {
 }
 
 // Heartbeat extends the claim deadline on a held claim. A worker calls this
-// periodically while processing a long job so the janitor does not reclaim it.
+// periodically while processing a long job so the janitor does not reclaim it. It
+// is owner-fenced: a heartbeat from a worker that no longer owns the claim (after
+// a reclaim + re-claim) is a no-op and never extends the new owner's deadline.
 func (q *RedisQueue) Heartbeat(ctx context.Context, c Claim) error {
 	score := time.Now().Add(q.visibility).UnixMilli()
-	// XX: only update an existing member, so a heartbeat never resurrects a job
-	// the janitor already reclaimed.
-	if err := q.rdb.ZAddXX(ctx, processingKey, redis.Z{Score: float64(score), Member: c.JobID}).Err(); err != nil {
+	if err := heartbeatScript.Run(ctx, q.rdb,
+		[]string{ownersKey, processingKey}, c.JobID, c.Worker, score).Err(); err != nil {
 		return fmt.Errorf("queue: heartbeat: %w", err)
 	}
 	return nil
 }
 
 // Ack marks a claimed job done: it is removed from the processing ZSET, its owner
-// entry and known-marker are cleared. Idempotent.
+// entry and known-marker are cleared. Idempotent and owner-fenced: a stale Ack
+// from a worker that no longer owns the claim is a no-op, so it cannot clear a new
+// owner's tracking after a reclaim + re-claim.
 func (q *RedisQueue) Ack(ctx context.Context, c Claim) error {
-	pipe := q.rdb.Pipeline()
-	pipe.ZRem(ctx, processingKey, c.JobID)
-	pipe.HDel(ctx, ownersKey, c.JobID)
-	pipe.SRem(ctx, knownSetKey, c.JobID)
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := ackScript.Run(ctx, q.rdb,
+		[]string{processingKey, ownersKey, knownSetKey}, c.JobID, c.Worker).Err(); err != nil {
 		return fmt.Errorf("queue: ack: %w", err)
 	}
 	return nil
@@ -202,27 +240,34 @@ func (q *RedisQueue) Ack(ctx context.Context, c Claim) error {
 // Nack returns a claimed job to the pending list for another attempt (retryable
 // failure). The processing entry and owner are cleared and the known-marker is
 // dropped so a fresh enqueue can also re-queue it (idempotency is the DB's job).
+// It is owner-fenced: a stale Nack from a worker that no longer owns the claim is
+// a no-op, so it can neither double-push to pending nor clobber the new owner.
 func (q *RedisQueue) Nack(ctx context.Context, c Claim) error {
-	pipe := q.rdb.Pipeline()
-	pipe.ZRem(ctx, processingKey, c.JobID)
-	pipe.HDel(ctx, ownersKey, c.JobID)
-	pipe.SRem(ctx, knownSetKey, c.JobID)
-	pipe.LPush(ctx, pendingKey, c.JobID)
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := nackScript.Run(ctx, q.rdb,
+		[]string{processingKey, ownersKey, knownSetKey, pendingKey}, c.JobID, c.Worker).Err(); err != nil {
 		return fmt.Errorf("queue: nack: %w", err)
 	}
 	return nil
 }
 
+// reclaimBatch bounds how many expired claims one ReclaimExpired tick sweeps, so a
+// large expired backlog is drained in bounded chunks across successive janitor
+// ticks rather than in a single unbounded iteration.
+const reclaimBatch = 100
+
 // ReclaimExpired is the janitor sweep: every in-flight job whose claim deadline
 // has passed is re-queued to pending (and its known-marker cleared), regardless of
-// which worker claimed it. It returns the number of reclaimed jobs. Run it
-// periodically (interval < visibility) from the worker process.
+// which worker claimed it. It processes at most reclaimBatch ids per call and
+// returns the number of reclaimed jobs. Run it periodically (interval <
+// visibility) from the worker process; a backlog larger than the batch is cleared
+// over subsequent ticks.
 func (q *RedisQueue) ReclaimExpired(ctx context.Context, now time.Time) (int, error) {
 	nowMillis := now.UnixMilli()
 	ids, err := q.rdb.ZRangeByScore(ctx, processingKey, &redis.ZRangeBy{
-		Min: "-inf",
-		Max: fmt.Sprintf("%d", nowMillis),
+		Min:    "-inf",
+		Max:    fmt.Sprintf("%d", nowMillis),
+		Offset: 0,
+		Count:  reclaimBatch,
 	}).Result()
 	if err != nil {
 		return 0, fmt.Errorf("queue: list expired: %w", err)

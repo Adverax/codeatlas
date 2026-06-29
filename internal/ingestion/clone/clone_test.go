@@ -54,6 +54,50 @@ func TestClone_RetriesAndRedactsOnFailure(t *testing.T) {
 	}
 }
 
+// TestAuthEnv_TokenOffArgvOntoEnv (F-002): the PAT must NOT appear on the git
+// command line (where /proc/<pid>/cmdline and ps would expose it) — it travels
+// only through the child process environment as an http.extraHeader.
+func TestAuthEnv_TokenOffArgvOntoEnv(t *testing.T) {
+	const tok = "ghp_secrettoken_must_not_leak"
+
+	// argv carries no credential, regardless of branch.
+	for _, branch := range []string{"", "main"} {
+		for _, a := range cloneArgs("https://github.com/acme/repo.git", branch, "/tmp/ws") {
+			if strings.Contains(a, tok) || strings.Contains(a, "extraHeader") || strings.Contains(a, "AUTHORIZATION") {
+				t.Fatalf("clone argv leaked credential material: %q", a)
+			}
+		}
+	}
+
+	// A public clone (empty token) adds no auth env at all.
+	if env := authEnv(""); env != nil {
+		t.Errorf("authEnv(\"\") = %v, want nil for a public repo", env)
+	}
+
+	// The header travels via GIT_CONFIG_* env, base64-encoded.
+	want := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	got := map[string]string{}
+	for _, e := range authEnv(tok) {
+		kv := strings.SplitN(e, "=", 2)
+		got[kv[0]] = kv[1]
+	}
+	if got["GIT_CONFIG_COUNT"] != "1" {
+		t.Errorf("GIT_CONFIG_COUNT = %q, want 1", got["GIT_CONFIG_COUNT"])
+	}
+	if got["GIT_CONFIG_KEY_0"] != "http.extraHeader" {
+		t.Errorf("GIT_CONFIG_KEY_0 = %q, want http.extraHeader", got["GIT_CONFIG_KEY_0"])
+	}
+	if got["GIT_CONFIG_VALUE_0"] != "AUTHORIZATION: basic "+want {
+		t.Errorf("GIT_CONFIG_VALUE_0 = %q, want the basic auth header", got["GIT_CONFIG_VALUE_0"])
+	}
+	// The bare token is never the raw env value (only its base64 header form).
+	for _, e := range authEnv(tok) {
+		if strings.Contains(e, tok) {
+			t.Fatalf("auth env leaked the bare token: %q", e)
+		}
+	}
+}
+
 // TestClone_ContextCancelAborts: a cancelled context aborts the clone loop fast.
 func TestClone_ContextCancelAborts(t *testing.T) {
 	c := NewGitCloner(Options{Timeout: 5 * time.Second, MaxAttempts: 5, BaseBackoff: time.Second})

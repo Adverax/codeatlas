@@ -1,0 +1,119 @@
+version: 1
+generated_at: "2026-06-29T16:00:00Z"
+target: "card/004-ingestion-core (CARD-004, CTX-002) — cycle 3/3 final"
+overall_score: 8.5
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/ingestion/job/orchestrator.go"
+    - "internal/ingestion/job/job.go"
+    - "internal/ingestion/job/worker.go"
+    - "internal/ingestion/job/ports.go"
+    - "internal/ingestion/jobpg/pgstore.go"
+    - "internal/ingestion/clone/clone.go"
+    - "internal/ingestion/queue/queue.go"
+    - "internal/observability/collector/collector.go"
+    - "app/worker/worker.go"
+    - "internal/platform/migrate/migrations/0004_ingestion.{up,down}.sql"
+    - "internal/ingestion/job/worker_shutdown_test.go"
+    - "internal/ingestion/job/orchestrator_test.go (F-001 test)"
+    - "internal/ingestion/job/harness_test.go (memStore fake)"
+  not_reached:
+    - "internal/ingestion/jobpg/pgstore_integration_test.go (read partially)"
+    - "internal/platform/credentials/credentials.go (spot-checked aesgcm only)"
+  confidence: high
+metrics:
+  diff: { files: 15, added: 478, removed: 90 }
+  max_fan_in: { symbol: "Store.StartJob", callers: 1 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/job/orchestrator.go", "internal/ingestion/queue/queue.go"]
+  cochange_missing: []
+
+root_causes: []
+
+findings:
+  - id: F-101
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/orchestrator.go
+    line: 95
+    title: "Reclaim re-entry indexes content at fresh HEAD but snapshot records original commit_hash"
+    description: |
+      On a janitor-reclaim re-entry the orchestrator re-clones the branch (getting the
+      CURRENT HEAD, ws.CommitHash=C2), but j.Start is a no-op on a running job and StartJob
+      no longer overwrites commit_hash, so the job/snapshot keep the originally-claimed C1.
+      If the branch advanced inside the visibility window the indexed files come from C2 while
+      the snapshot reports C1 — a small content/commit divergence. Self-heals on next reindex.
+    suggestion: |
+      Acceptable for MVP. If exactness matters, pin the resumed clone to the persisted
+      commit_hash (git checkout <commit_hash>) rather than branch HEAD on the resume path.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-102
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/orchestrator.go
+    line: 122
+    title: "job_started metric increment lost if worker crashes between StartJob commit and observer call"
+    description: |
+      observer.IngestionJobStarted is called AFTER the StartJob tx commits and is gated on
+      fresh; a crash in that narrow window emits the job_started outbox event (committed) but
+      never increments the started counter, and the reclaim resume (fresh=false) will not
+      re-increment. Best-effort metric undercount only; the authoritative event is durable.
+    suggestion: |
+      Accept (metrics are best-effort) or rebuild started-count from the outbox/event stream
+      rather than an at-most-once side effect.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-103
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/ingestion/job/worker.go
+    line: 87
+    title: "Graceful shutdown logs every in-flight job as an Error"
+    description: |
+      On ctx cancellation orchestrator.Run returns ctx.Err() (context.Canceled), which the
+      worker treats as a retryable error and logs at Error level ("job processing failed;
+      requeueing"). During a normal drain every in-flight job emits an error log line — noisy
+      and may trip alerting.
+    suggestion: |
+      Special-case errors.Is(err, context.Canceled) to log at Info/Debug and still Nack.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-104
+    severity: info
+    category: tech-debt
+    type: gap
+    file: internal/ingestion/clone/clone.go
+    line: 41
+    title: "Stale doc comment on Spec.Token still says 'injected into the clone URL'"
+    description: |
+      The token is now passed via the child-process env http.extraHeader, never the URL, but
+      the Spec.Token field comment still reads "It is injected into the clone URL and never
+      logged." Misleading after the F-002 fix.
+    suggestion: |
+      Update the comment to reference the authEnv/http.extraHeader mechanism.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

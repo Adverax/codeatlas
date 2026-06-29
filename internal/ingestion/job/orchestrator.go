@@ -106,7 +106,8 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 	if err != nil {
 		return err
 	}
-	if err := o.store.StartJob(ctx, j, started); err != nil {
+	freshStart, err := o.store.StartJob(ctx, j, started)
+	if err != nil {
 		// A lost claim (another worker advanced the job) aborts silently: no
 		// retry, no further events. The DB row is the single-writer authority.
 		if errors.Is(err, ErrLostClaim) {
@@ -114,7 +115,12 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		}
 		return fmt.Errorf("orchestrator: persist start: %w", err)
 	}
-	o.observer.IngestionJobStarted(ctx, j.ProjectID(), j.ID())
+	// Emit the started event/metric EXACTLY ONCE: on a janitor-reclaim re-entry of
+	// an already-running job (freshStart=false) the original run already emitted it,
+	// so re-incrementing here would break the single-ordered-series invariant.
+	if freshStart {
+		o.observer.IngestionJobStarted(ctx, j.ProjectID(), j.ID())
+	}
 
 	// 3. Detect structure + apply exclusions.
 	rules, err := o.exclusions.Rules(ctx, j.ProjectID())
@@ -434,7 +440,7 @@ func (o *Orchestrator) hardFail(ctx context.Context, j *IngestionJob, cause erro
 		}
 		return fmt.Errorf("orchestrator: persist failure: %w (cause: %v)", perr, cause)
 	}
-	o.observer.FileFailed(ctx, j.ProjectID(), "", cause.Error())
+	o.observer.IngestionJobFailed(ctx, j.ProjectID(), j.ID(), cause.Error())
 	return nil
 }
 

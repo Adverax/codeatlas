@@ -136,6 +136,24 @@ func TestObservability_FailedFilesIncrementFailedCount(t *testing.T) {
 	}
 }
 
+// TestObservability_JobFailedIncrementsDedicatedCounter (F-005): a hard job
+// failure records the dedicated ingestion_jobs_failed_total counter and an
+// ingestion_job_failed log — distinct from the per-file FileFailed metric.
+func TestObservability_JobFailedIncrementsDedicatedCounter(t *testing.T) {
+	c, reg, buf := newTestCollector(t)
+
+	c.IngestionJobFailed(context.Background(), "proj-hf", "job-hf", "clone failed: repository unreachable")
+
+	out := scrapeMetrics(t, reg)
+	want := `ingestion_jobs_failed_total{project_id="proj-hf",context="ingestion"} 1`
+	if !strings.Contains(out, want) {
+		t.Errorf("expected job-failed counter incremented:\n%s", out)
+	}
+	if !logMessages(t, buf)["ingestion_job_failed"] {
+		t.Error("missing ingestion_job_failed structured log entry")
+	}
+}
+
 // TestObservability_AllPipelineStagesEmitLogs covers AC-085.
 func TestObservability_AllPipelineStagesEmitLogs(t *testing.T) {
 	c, reg, buf := newTestCollector(t)

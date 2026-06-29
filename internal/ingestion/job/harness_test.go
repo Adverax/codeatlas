@@ -17,17 +17,22 @@ import (
 // ExclusionResolver for orchestrator tests. It runs the full pipeline without
 // Postgres or Redis (the suite stays green without infrastructure).
 type memStore struct {
-	mu         sync.Mutex
-	jobs       map[string]*job.IngestionJob
-	triggers   map[string]string // triggerEventID -> jobID
-	events     []platformevents.Event
-	outcomes   []job.FileOutcome
-	snapshots  []string
-	exclusions []string
+	mu          sync.Mutex
+	jobs        map[string]*job.IngestionJob
+	triggers    map[string]string // triggerEventID -> jobID
+	startedJobs map[string]bool   // jobID -> job_started already emitted
+	events      []platformevents.Event
+	outcomes    []job.FileOutcome
+	snapshots   []string
+	exclusions  []string
 }
 
 func newMemStore() *memStore {
-	return &memStore{jobs: map[string]*job.IngestionJob{}, triggers: map[string]string{}}
+	return &memStore{
+		jobs:        map[string]*job.IngestionJob{},
+		triggers:    map[string]string{},
+		startedJobs: map[string]bool{},
+	}
 }
 
 func (m *memStore) CreateJob(_ context.Context, j *job.IngestionJob) error {
@@ -51,11 +56,18 @@ func (m *memStore) LoadJob(_ context.Context, jobID string) (*job.IngestionJob, 
 	return j, nil
 }
 
-func (m *memStore) StartJob(_ context.Context, _ *job.IngestionJob, started platformevents.Event) error {
+// StartJob mirrors the real adapter's single-emission semantics: the job_started
+// event is written EXACTLY ONCE per job. A reclaim re-entry of an already-started
+// (running) job is a RESUME — it returns started=false and writes no event.
+func (m *memStore) StartJob(_ context.Context, j *job.IngestionJob, started platformevents.Event) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.startedJobs[j.ID()] {
+		return false, nil // resume: already started, do not re-emit
+	}
+	m.startedJobs[j.ID()] = true
 	m.events = append(m.events, started)
-	return nil
+	return true, nil
 }
 
 func (m *memStore) SaveOutcome(_ context.Context, _ string, o job.FileOutcome, evts []platformevents.Event) error {
@@ -192,6 +204,7 @@ func (nopObserver) IngestionJobStarted(context.Context, string, string)         
 func (nopObserver) FileIndexed(context.Context, string, string)                              {}
 func (nopObserver) FileSkipped(context.Context, string, string, string)                      {}
 func (nopObserver) FileFailed(context.Context, string, string, string)                       {}
+func (nopObserver) IngestionJobFailed(context.Context, string, string, string)               {}
 func (nopObserver) IngestionJobCompleted(context.Context, string, collector.IngestionResult) {}
 func (nopObserver) IngestionJobPartiallyFailed(context.Context, string, collector.IngestionResult) {
 }

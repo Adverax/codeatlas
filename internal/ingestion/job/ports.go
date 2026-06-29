@@ -20,8 +20,14 @@ type Store interface {
 	CreateJob(ctx context.Context, j *IngestionJob) error
 	// LoadJob rehydrates a job by id, returning ErrJobNotFound when absent.
 	LoadJob(ctx context.Context, jobID string) (*IngestionJob, error)
-	// StartJob persists the running transition and the JobStarted event atomically.
-	StartJob(ctx context.Context, j *IngestionJob, started platformevents.Event) error
+	// StartJob persists the running transition and writes the JobStarted event in
+	// the same transaction — but only on a real pending→running transition. It
+	// returns started=true when the event was written (fresh start), started=false
+	// with a nil error on a janitor-reclaim re-entry of an already-running job (a
+	// RESUME: no event, no metric), and ErrLostClaim when the job is already
+	// terminal (no event). This makes job_started a single-emission lifecycle event
+	// even on the crash-recovery path.
+	StartJob(ctx context.Context, j *IngestionJob, started platformevents.Event) (fresh bool, err error)
 	// SaveOutcome persists one file outcome row and its events atomically.
 	SaveOutcome(ctx context.Context, jobID string, o FileOutcome, evts []platformevents.Event) error
 	// CompleteJob persists the terminal transition and the completion event
@@ -115,6 +121,9 @@ type Observer interface {
 	FileIndexed(ctx context.Context, projectID, path string)
 	FileSkipped(ctx context.Context, projectID, path, reason string)
 	FileFailed(ctx context.Context, projectID, path, reason string)
+	// IngestionJobFailed records a job-level hard failure (e.g. clone failed before
+	// any file ran; AC-045). Distinct from the per-file FileFailed metric.
+	IngestionJobFailed(ctx context.Context, projectID, jobID, reason string)
 	IngestionJobCompleted(ctx context.Context, projectID string, r collector.IngestionResult)
 	IngestionJobPartiallyFailed(ctx context.Context, projectID string, r collector.IngestionResult)
 }

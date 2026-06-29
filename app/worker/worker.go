@@ -145,7 +145,12 @@ func runJanitor(ctx context.Context, q *queue.RedisQueue, logger *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := q.ReclaimExpired(context.WithoutCancel(ctx), time.Now())
+			// Bound the sweep: WithoutCancel keeps the janitor reclaiming during a
+			// drain (ctx already cancelled), but WithTimeout caps it so an
+			// unresponsive Redis at shutdown cannot block wg.Wait() forever.
+			reclaimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			n, err := q.ReclaimExpired(reclaimCtx, time.Now())
+			cancel()
 			if err != nil {
 				logger.Warn("janitor reclaim failed", slog.Any("error", err))
 			} else if n > 0 {

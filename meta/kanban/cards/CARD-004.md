@@ -187,3 +187,18 @@ IngestionJob emits JobStarted → File* → Completed). Ordering is guaranteed b
 exactly one worker, which owns it for its whole lifetime and is the sole writer of
 its events; the outbox's monotonic id then preserves that order on delivery. This
 resolves CARD-001's deferred per-aggregate-ordering precondition for this context.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 5.5** — 1 CRITICAL (crash recovery: per-worker processing list never swept after hard crash → jobs stranded; knownSet blocks re-queue) + 3 important (PAT on disk; no terminal event on hard fail; no DB single-writer backstop). Two highest risks verified CLEAN: cipher format matches CARD-003 byte-for-byte; secret zero-leak structural. → fix.
+- **Review 2/3 — 7.0** — critical resolved (shared deadline-ZSET janitor + Lua claim, independent of worker id; DB ErrLostClaim guards + UNIQUE(job_id,file_path)). 3 new important: duplicate JobStarted on reclaim re-entry; PAT moved off disk but onto argv (/proc cmdline); shutdown ops unbounded (WithoutCancel). → fix.
+- **Review 3/3 — 8.5** — all resolved, crit 0, imp 0. JobStarted exactly-once (pending→running; reclaim = silent resume); PAT in child-process env only (GIT_CONFIG_*); bounded shutdown; owner-fenced ack/nack/heartbeat; IngestionJobFailed metric.
+- **Severity gate:** 8.5 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — 12 named tests green (AC-043..048, 051..054, 081, 088), incl. TestSecurity_NoSecretInChunksOrLLMPayloads.
+- **Per-aggregate ordering (CARD-001 deferred precondition):** resolved — single-writer-per-job enforced by Redis claim + DB status guards; lapsed-claim re-queue cannot produce a duplicate event series.
+- **Token-flow:** platform credentials resolver (token_ref → decrypted PAT, shared key); no cross-context import; secret never in events. Trade-off: cipher format known to two shared-kernel packages.
+- **Deferred minors (follow-up):** pin resumed clone to the persisted commit_hash (avoid HEAD drift on reclaim); job_started metric best-effort undercount if crash between commit and observer; downgrade graceful-shutdown in-flight logs from Error→Info; stale doc comment on Spec.Token. NopIndexer is the CARD-005 seam (no real chunk/embed yet).
+- **Note:** internal/observability/collector/collector.go gained Observer.IngestionJobFailed (+ ingestion_jobs_failed_total) — necessary to satisfy the new observer interface method.
