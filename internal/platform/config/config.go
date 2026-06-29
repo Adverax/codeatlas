@@ -30,8 +30,13 @@ type Config struct {
 	Relay     RelayConfig     `yaml:"relay"`
 	Auth      AuthConfig      `yaml:"auth"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
-	// WorkerPoolSize bounds the number of concurrently processed background jobs.
+	// WorkerPoolSize bounds the number of concurrent worker loops in the pool
+	// (NFR-008): how many IngestionJobs run concurrently across the process.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
+	// WorkerFileConcurrency bounds intra-job parallelism (NFR-001, ADR-0015): how
+	// many files of a SINGLE IngestionJob are chunk→embed→stored concurrently.
+	// Total concurrent provider calls remain capped by Embedding.MaxConcurrency.
+	WorkerFileConcurrency int `yaml:"worker_file_concurrency"`
 	// WorkerMetricsAddr is the TCP address the worker process listens on for
 	// Prometheus scrapes. It is separate from the main HTTP server so each
 	// process can be scraped independently (NFR-009).
@@ -118,8 +123,13 @@ type EmbeddingConfig struct {
 	Model string `yaml:"model"`
 	// BatchSize bounds how many chunk texts are sent per EXT-003 call.
 	BatchSize int `yaml:"batch_size"`
-	// Concurrency caps how many embedding batches run at once.
+	// Concurrency caps how many embedding batches run at once WITHIN a single
+	// Generate call (one file).
 	Concurrency int `yaml:"concurrency"`
+	// MaxConcurrency is the GLOBAL ceiling on concurrent EXT-003 provider calls
+	// across the whole process — all workers, all in-flight jobs, all files
+	// (provider rate-limit safety, ADR-0015). A value <= 0 disables the global cap.
+	MaxConcurrency int `yaml:"max_concurrency"`
 	// CallTimeout bounds a single EXT-003 call.
 	CallTimeout time.Duration `yaml:"call_timeout"`
 	// MaxRetries is the number of additional attempts after a transient failure.
@@ -162,14 +172,16 @@ func Default() Config {
 			ClockSkew:     60 * time.Second,
 		},
 		Embedding: EmbeddingConfig{
-			Model:       "text-embedding-3-small",
-			BatchSize:   64,
-			Concurrency: 4,
-			CallTimeout: 30 * time.Second,
-			MaxRetries:  3,
+			Model:          "text-embedding-3-small",
+			BatchSize:      64,
+			Concurrency:    4,
+			MaxConcurrency: 8,
+			CallTimeout:    30 * time.Second,
+			MaxRetries:     3,
 		},
-		WorkerPoolSize:    10,
-		WorkerMetricsAddr: ":9091",
+		WorkerPoolSize:        10,
+		WorkerFileConcurrency: 8,
+		WorkerMetricsAddr:     ":9091",
 	}
 }
 
@@ -254,8 +266,10 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_REDIS_POOL_SIZE", &cfg.Redis.PoolSize},
 		{"CODEATLAS_RELAY_BATCH_SIZE", &cfg.Relay.BatchSize},
 		{"CODEATLAS_WORKER_POOL_SIZE", &cfg.WorkerPoolSize},
+		{"CODEATLAS_WORKER_FILE_CONCURRENCY", &cfg.WorkerFileConcurrency},
 		{"CODEATLAS_EMBEDDING_BATCH_SIZE", &cfg.Embedding.BatchSize},
 		{"CODEATLAS_EMBEDDING_CONCURRENCY", &cfg.Embedding.Concurrency},
+		{"CODEATLAS_EMBEDDING_MAX_CONCURRENCY", &cfg.Embedding.MaxConcurrency},
 		{"CODEATLAS_EMBEDDING_MAX_RETRIES", &cfg.Embedding.MaxRetries},
 	} {
 		if err := setInt(e.target, getenv(e.key)); err != nil {
@@ -308,10 +322,11 @@ func (c Config) Validate() error {
 	}
 
 	positiveInts := map[string]int{
-		"db.max_conns":     c.DB.MaxConns,
-		"redis.pool_size":  c.Redis.PoolSize,
-		"relay.batch_size": c.Relay.BatchSize,
-		"worker_pool_size": c.WorkerPoolSize,
+		"db.max_conns":            c.DB.MaxConns,
+		"redis.pool_size":         c.Redis.PoolSize,
+		"relay.batch_size":        c.Relay.BatchSize,
+		"worker_pool_size":        c.WorkerPoolSize,
+		"worker_file_concurrency": c.WorkerFileConcurrency,
 	}
 	for name, v := range positiveInts {
 		if v <= 0 {

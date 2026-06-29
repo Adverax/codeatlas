@@ -89,13 +89,17 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		}
 	}()
 
-	// Launch the competing-consumer worker pool (ADR-0015). Each replica claims
-	// jobs independently; one worker owns a job for its lifetime so its event
-	// series is single-writer ordered.
+	// Launch the competing-consumer worker pool (ADR-0015, NFR-008). Each replica
+	// claims jobs independently; one worker owns a job for its lifetime so its event
+	// series is single-writer ordered. The pool runs WorkerPoolSize loops so ≥10
+	// projects ingest concurrently. Pool utilisation + throughput are observed via a
+	// shared poolMetrics registered on the same registry the /metrics endpoint serves.
+	poolMetrics := newPoolMetrics(reg, cfg.WorkerPoolSize)
 	var wg sync.WaitGroup
 	host, _ := os.Hostname()
 	for i := 0; i < cfg.WorkerPoolSize; i++ {
 		w := job.NewWorker(fmt.Sprintf("%s-%d-%d", host, os.Getpid(), i), ingQueue, orch, 0, logger)
+		w.SetMetrics(poolMetrics)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -116,7 +120,10 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		runJanitor(ctx, ingQueue, logger)
 	}()
 
-	logger.Info("worker started", slog.Int("ingestion_workers", cfg.WorkerPoolSize))
+	logger.Info("worker started",
+		slog.Int("ingestion_workers", cfg.WorkerPoolSize),
+		slog.Int("file_concurrency", cfg.WorkerFileConcurrency),
+		slog.Int("embedding_max_concurrency", cfg.Embedding.MaxConcurrency))
 	relayErr := relay.Run(ctx)
 
 	// Drain the worker pool (ctx is already cancelled when relay.Run returns).
@@ -185,14 +192,15 @@ func buildOrchestrator(_ context.Context, cfg config.Config, pool *pgxpool.Pool,
 
 	cloner := clone.NewGitCloner(clone.Options{Timeout: 10 * time.Minute})
 	return job.NewOrchestrator(job.Deps{
-		Store:       store,
-		Cloner:      cloner,
-		Credentials: resolver,
-		Exclusions:  store,
-		Connections: store,
-		Indexer:     buildIndexer(cfg, pool, logger),
-		Snapshots:   store,
-		Observer:    col,
+		Store:           store,
+		Cloner:          cloner,
+		Credentials:     resolver,
+		Exclusions:      store,
+		Connections:     store,
+		Indexer:         buildIndexer(cfg, pool, logger),
+		Snapshots:       store,
+		Observer:        col,
+		FileConcurrency: cfg.WorkerFileConcurrency,
 	})
 }
 
@@ -222,11 +230,16 @@ func buildIndexer(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger) jo
 		provider = embed.NewHashEmbedder()
 	}
 
+	// A single process-wide Generator is shared by every worker and every file, so
+	// one CallLimiter sized by Embedding.MaxConcurrency caps the TOTAL concurrent
+	// EXT-003 calls across the whole pool regardless of intra-job/inter-job
+	// parallelism (ADR-0015 provider rate-limit safety). MaxConcurrency <= 0 → no cap.
 	generator := embed.NewGenerator(provider, chunks, embed.Options{
 		BatchSize:   cfg.Embedding.BatchSize,
 		Concurrency: cfg.Embedding.Concurrency,
 		CallTimeout: cfg.Embedding.CallTimeout,
 		MaxRetries:  cfg.Embedding.MaxRetries,
+		Limiter:     embed.NewSemaphore(cfg.Embedding.MaxConcurrency),
 	})
 	return index.New(parse.New(parse.Options{}), generator, chunks)
 }

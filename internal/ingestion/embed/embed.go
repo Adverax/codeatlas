@@ -67,6 +67,13 @@ type Options struct {
 	MaxRetries int
 	// BaseBackoff is the first retry delay; it doubles each attempt with jitter.
 	BaseBackoff time.Duration
+	// Limiter, when non-nil, is a GLOBAL ceiling on concurrent provider calls
+	// shared across every Generate invocation (i.e. across all files, all jobs, all
+	// workers) so the total fan-out to EXT-003 stays under a provider-safe bound
+	// regardless of intra-job parallelism (ADR-0015). A nil Limiter is unlimited.
+	// It MUST be the same instance for every file/job that should share the budget,
+	// so set it once on the single process-wide Generator.
+	Limiter CallLimiter
 }
 
 func (o Options) normalized() Options {
@@ -274,9 +281,20 @@ func (g *Generator) embedBatchWithRetry(ctx context.Context, texts []string) ([]
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// Acquire the GLOBAL provider-call budget (if configured) only around the
+		// actual call — NOT during the backoff sleep above — so a backing-off batch
+		// frees its slot for another batch/file/job (ADR-0015 provider rate cap).
+		if g.opts.Limiter != nil {
+			if err := g.opts.Limiter.Acquire(ctx); err != nil {
+				return nil, err
+			}
+		}
 		callCtx, cancel := context.WithTimeout(ctx, g.opts.CallTimeout)
 		vecs, err := g.provider.Embed(callCtx, texts)
 		cancel()
+		if g.opts.Limiter != nil {
+			g.opts.Limiter.Release()
+		}
 		if err == nil {
 			return vecs, nil
 		}

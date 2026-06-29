@@ -21,6 +21,16 @@ type ClaimQueue interface {
 	Nack(ctx context.Context, c queue.Claim) error
 }
 
+// PoolMetrics observes worker-pool utilisation and throughput (NFR-008
+// observability). A worker calls JobStarted when it begins processing a claimed
+// job and JobFinished when it is done (acked reports the terminal outcome). All
+// methods must be safe for concurrent use and non-blocking; a nil PoolMetrics
+// disables instrumentation.
+type PoolMetrics interface {
+	JobStarted()
+	JobFinished(acked bool)
+}
+
 // Worker is a stateless ingestion worker replica. It claims jobs from the queue
 // and runs them through the Orchestrator. Because one worker owns a claimed job
 // for its whole lifetime, that job's ordered series of outbox events is produced
@@ -31,6 +41,7 @@ type Worker struct {
 	orchestrator *Orchestrator
 	heartbeat    time.Duration
 	logger       *slog.Logger
+	metrics      PoolMetrics
 }
 
 // NewWorker builds a worker. id identifies this replica (e.g. hostname+pid);
@@ -45,6 +56,11 @@ func NewWorker(id string, q ClaimQueue, orch *Orchestrator, heartbeat time.Durat
 	}
 	return &Worker{id: id, queue: q, orchestrator: orch, heartbeat: heartbeat, logger: logger}
 }
+
+// SetMetrics attaches a PoolMetrics observer for utilisation/throughput gauges
+// (NFR-008). It is intended to be called once during pool wiring before Run; a
+// nil m leaves the worker uninstrumented.
+func (w *Worker) SetMetrics(m PoolMetrics) { w.metrics = m }
 
 // Run claims and processes jobs until ctx is cancelled, returning ctx.Err() on
 // shutdown. Crash recovery is handled by the janitor (app/worker), not here: a
@@ -76,6 +92,9 @@ func (w *Worker) Run(ctx context.Context) error {
 // process runs one claimed job with a heartbeat keeping the claim alive. A
 // retryable error nacks the job back to the queue; success (terminal job) acks it.
 func (w *Worker) process(ctx context.Context, claim queue.Claim) {
+	if w.metrics != nil {
+		w.metrics.JobStarted()
+	}
 	hbCtx, stopHB := context.WithCancel(ctx)
 	defer stopHB()
 	go w.beat(hbCtx, claim)
@@ -84,6 +103,9 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 	stopHB()
 
 	if err != nil {
+		if w.metrics != nil {
+			w.metrics.JobFinished(false)
+		}
 		w.logger.Error("job processing failed; requeueing",
 			slog.String("job_id", claim.JobID), slog.Any("error", err))
 		// WithoutCancel so the nack still runs after ctx is cancelled (shutdown),
@@ -94,6 +116,9 @@ func (w *Worker) process(ctx context.Context, claim queue.Claim) {
 			w.logger.Error("nack failed", slog.String("job_id", claim.JobID), slog.Any("error", nerr))
 		}
 		return
+	}
+	if w.metrics != nil {
+		w.metrics.JobFinished(true)
 	}
 	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

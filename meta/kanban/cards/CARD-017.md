@@ -58,4 +58,52 @@ Harden the Job Queue Adapter (`internal/ingestion/queue/**.go`, COMP-008) and th
 
 ## Worktree notes
 
-—
+### CARD-017 implementation (scale-out + throughput layer)
+
+Built on the existing CARD-004 queue/worker + CARD-005 embed Generator (extended, not rebuilt).
+
+1. **Worker pool (NFR-008, ADR-0015/0010).** The `app/worker` pool already ran
+   `WorkerPoolSize` competing-consumer loops; added shared pool observability
+   (`app/worker/poolmetrics.go`) wired onto the worker's `/metrics` registry:
+   `ingestion_pool_workers` (size gauge), `ingestion_pool_active_workers` +
+   `ingestion_inflight_jobs` (utilisation gauges), and
+   `ingestion_pool_jobs_processed_total{outcome}` (throughput). A `job.PoolMetrics`
+   hook on `Worker` (set via `Worker.SetMetrics`) reports JobStarted/JobFinished.
+   Graceful pool shutdown (drain in-flight, bounded ack/nack) was already present
+   and is now covered by a goleak no-leak test.
+
+2. **Intra-job parallelism (NFR-001, ADR-0015).** `Orchestrator.Run` step 5 now
+   processes a job's candidate files concurrently under a bounded
+   `errgroup` (`SetLimit(fileConcurrency)`, configurable, default 8). The
+   chunk→embed→store work overlaps; a per-run `sync.Mutex` serialises the
+   aggregate mutation + per-file outcome persist so the in-memory `IngestionJob`
+   stays single-writer-consistent and DB outcome writes don't race. Per-file
+   failure isolation, the secret pre-chunk gate, single job_started / single
+   terminal event, and ErrLostClaim silent-abort are all preserved.
+
+3. **Global EXT-003 rate cap (ADR-0015).** Added `embed.CallLimiter` +
+   `embed.NewSemaphore(n)` (`internal/ingestion/embed/limiter.go`), wired into the
+   `embed.Generator` via `Options.Limiter` and acquired only around each provider
+   call (not during backoff). The single process-wide Generator shares one limiter
+   sized by `CODEATLAS_EMBEDDING_MAX_CONCURRENCY` (default 8), so total concurrent
+   provider calls stay under the ceiling regardless of how many files/jobs/workers
+   run in parallel.
+
+4. **Config.** New knobs: `CODEATLAS_WORKER_FILE_CONCURRENCY` (default 8, validated
+   > 0) and `CODEATLAS_EMBEDDING_MAX_CONCURRENCY` (default 8; ≤0 = unlimited).
+
+**Tests added:** global-rate-cap (`embed/limiter_test.go`: fake provider records
+max observed concurrency, asserts ≤ ceiling under many parallel Generate calls);
+intra-job parallel-files + isolation + exactly-one-lifecycle-event; ≥10-worker pool
+claims distinct jobs concurrently with no double-processing (barrier proves 10-way
+overlap, each job acked exactly once); graceful-shutdown no-leak (goleak);
+serial-vs-parallel throughput test (NFR-001 evidence, observed ~7.4x speedup) +
+`BenchmarkIntraJob_ParallelFiles`. goleak added to go.mod.
+
+**Gate results:** `go build ./...` and `go build -tags=integration ./...` green;
+`go test ./...` green; `go test -race ./internal/ingestion/... ./app/...` green;
+`go vet ./...` clean; `golangci-lint` 0 issues; `make archcheck` OK (no
+cross-context imports — only platform + observability). The infra-dependent ACs
+(AC-077 full 100k-LOC clone, AC-084 with real queue) are exercised here as
+infra-free unit/throughput proofs per the card's "do NOT actually index 100k LOC"
+guidance.

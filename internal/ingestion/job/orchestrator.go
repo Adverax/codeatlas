@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/adverax/codeatlas/internal/ingestion/clone"
 	"github.com/adverax/codeatlas/internal/ingestion/detect"
@@ -30,6 +33,9 @@ type Orchestrator struct {
 	snapshots   SnapshotStore
 	observer    Observer
 	now         func() time.Time
+	// fileConcurrency bounds how many of a single job's files are processed
+	// concurrently (NFR-001 intra-job parallelism, ADR-0015). Always >= 1.
+	fileConcurrency int
 }
 
 // Deps bundles the orchestrator's collaborators.
@@ -45,6 +51,9 @@ type Deps struct {
 	Observer    Observer
 	// Now is injectable for deterministic tests; defaults to time.Now().UTC().
 	Now func() time.Time
+	// FileConcurrency bounds intra-job file parallelism (NFR-001, ADR-0015). A
+	// value <= 0 defaults to 8 (ADR-0015 worker_concurrency default).
+	FileConcurrency int
 }
 
 // NewOrchestrator builds an orchestrator. A nil Scanner defaults to secret.New();
@@ -56,17 +65,21 @@ func NewOrchestrator(d Deps) *Orchestrator {
 	if d.Now == nil {
 		d.Now = func() time.Time { return time.Now().UTC() }
 	}
+	if d.FileConcurrency <= 0 {
+		d.FileConcurrency = 8
+	}
 	return &Orchestrator{
-		store:       d.Store,
-		cloner:      d.Cloner,
-		credentials: d.Credentials,
-		exclusions:  d.Exclusions,
-		connections: d.Connections,
-		indexer:     d.Indexer,
-		scanner:     d.Scanner,
-		snapshots:   d.Snapshots,
-		observer:    d.Observer,
-		now:         d.Now,
+		store:           d.Store,
+		cloner:          d.Cloner,
+		credentials:     d.Credentials,
+		exclusions:      d.Exclusions,
+		connections:     d.Connections,
+		indexer:         d.Indexer,
+		scanner:         d.Scanner,
+		snapshots:       d.Snapshots,
+		observer:        d.Observer,
+		now:             d.Now,
+		fileConcurrency: d.FileConcurrency,
 	}
 }
 
@@ -142,19 +155,33 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		}
 	}
 
-	// 5. ProcessFile per candidate in an isolated error boundary (FR-016).
+	// 5. ProcessFile per candidate concurrently under a bounded worker-group
+	// (NFR-001 intra-job parallelism, ADR-0015). The chunk→embed→store work of
+	// distinct files overlaps up to fileConcurrency; the aggregate mutation + the
+	// per-file outcome persist for each file is serialised by mu so the in-memory
+	// IngestionJob stays single-writer-consistent and the DB outcome writes do not
+	// race. Per-file failures remain isolated (FR-016): processFile records them and
+	// returns nil — only an infrastructure/persistence error (or ErrLostClaim)
+	// propagates, which cancels the group so siblings stop promptly.
+	var mu sync.Mutex
+	grp, gctx := errgroup.WithContext(ctx)
+	grp.SetLimit(o.fileConcurrency)
 	for _, c := range res.Candidates {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := o.processFile(ctx, j, builder, c); err != nil {
-			// Only infrastructure/persistence errors propagate (retryable); a
-			// file's own parse/embed/secret outcome is recorded, never returned.
-			if errors.Is(err, ErrLostClaim) {
-				return nil
+		c := c
+		grp.Go(func() error {
+			if gctx.Err() != nil {
+				return gctx.Err()
 			}
-			return err
+			return o.processFile(gctx, &mu, j, builder, c)
+		})
+	}
+	if err := grp.Wait(); err != nil {
+		// A lost claim aborts silently (another worker advanced the job); any other
+		// error is an infrastructure failure the worker retries via nack.
+		if errors.Is(err, ErrLostClaim) {
+			return nil
 		}
+		return err
 	}
 
 	// 6. Create the snapshot and complete (INV-005).
@@ -190,30 +217,38 @@ func (o *Orchestrator) cloneWorkspace(ctx context.Context, j *IngestionJob) (clo
 // secret scan runs PRE-chunk: a hit excludes the whole file before any Indexer
 // call, so no secret value can reach a chunk or an external embedding call
 // (INV-008, NFR-005, POL-003).
-func (o *Orchestrator) processFile(ctx context.Context, j *IngestionJob, b *ingevents.Builder, c detect.Candidate) (err error) {
+// mu serialises the aggregate mutation + per-file outcome persistence so that,
+// although files are processed concurrently, the shared IngestionJob and the
+// outcome writes are touched by one goroutine at a time (single-writer). The
+// expensive chunk→embed→store work in indexer.Index runs OUTSIDE the lock so
+// files genuinely overlap.
+func (o *Orchestrator) processFile(ctx context.Context, mu *sync.Mutex, j *IngestionJob, b *ingevents.Builder, c detect.Candidate) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			// A panic in one file is isolated and recorded as a failure.
-			err = o.recordFailure(ctx, j, b, c.Path, "panic", fmt.Sprintf("panic: %v", r))
+			err = o.locked(mu, func() error {
+				return o.recordFailure(ctx, j, b, c.Path, "panic", fmt.Sprintf("panic: %v", r))
+			})
 		}
 	}()
 
 	// Always-skip-by-path check first (covers unreadable .env/cert files).
 	if finding, hit := o.scanner.ScanPath(c.Path); hit {
-		return o.recordSecret(ctx, j, b, c.Path, finding)
+		return o.locked(mu, func() error { return o.recordSecret(ctx, j, b, c.Path, finding) })
 	}
 
 	content, readErr := os.ReadFile(c.AbsPath)
 	if readErr != nil {
-		return o.recordFailure(ctx, j, b, c.Path, "read", readErr.Error())
+		return o.locked(mu, func() error { return o.recordFailure(ctx, j, b, c.Path, "read", readErr.Error()) })
 	}
 
 	// Secret pre-chunk gate.
 	if finding, hit := o.scanner.Scan(c.Path, content); hit {
-		return o.recordSecret(ctx, j, b, c.Path, finding)
+		return o.locked(mu, func() error { return o.recordSecret(ctx, j, b, c.Path, finding) })
 	}
 
-	// Chunk + embed (CARD-005). Reached ONLY for secret-free files.
+	// Chunk + embed (CARD-005). Reached ONLY for secret-free files. This is the
+	// parallel hot path — no lock is held here.
 	result, idxErr := o.indexer.Index(ctx, IndexRequest{
 		ProjectID: j.ProjectID(),
 		JobID:     j.ID(),
@@ -222,10 +257,18 @@ func (o *Orchestrator) processFile(ctx context.Context, j *IngestionJob, b *inge
 		Content:   content,
 	})
 	if idxErr != nil {
-		return o.recordFailure(ctx, j, b, c.Path, parserOf(idxErr), idxErr.Error())
+		return o.locked(mu, func() error { return o.recordFailure(ctx, j, b, c.Path, parserOf(idxErr), idxErr.Error()) })
 	}
 
-	return o.recordIndexed(ctx, j, b, c, result)
+	return o.locked(mu, func() error { return o.recordIndexed(ctx, j, b, c, result) })
+}
+
+// locked runs fn while holding mu, serialising aggregate mutation + persistence
+// across the concurrent per-file goroutines.
+func (o *Orchestrator) locked(mu *sync.Mutex, fn func() error) error {
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
 }
 
 func (o *Orchestrator) recordIndexed(ctx context.Context, j *IngestionJob, b *ingevents.Builder, c detect.Candidate, r IndexResult) error {
