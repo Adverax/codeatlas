@@ -122,3 +122,17 @@ foundation those ACs depend on and proves the underlying rules at the unit level
 role denial logic is satisfied by `Authorize`/`RequireRole` and tested here. The named
 `TestRetrieval_*` / `TestSecurity_*` tests belong to those downstream context cards and
 will consume this package's `FromContext` + `Authorize`.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build ./...` + `go test -race ./...` PASSED.
+- **Review cycle 1/3 — score 8.5** — crit 0, imp 0, minor 5. No correctness/security bugs; alg-pinning (rejects alg:none + HS/RS confusion), constant-time compare, verify-before-trust, fail-closed expiry, unspoofable context injection, NFR-007 clean.
+- **Severity gate:** 8.5 ≥ 8, crit/imp = 0 → success (no fix cycle).
+- **AC disposition (orchestrator):** CARD-002 delivers the FR-019 auth MECHANISM.
+  - AC-057 (401 no token) — ✓ mechanism implemented + unit-tested (`Gateway`, middleware_test.go).
+  - AC-056 (403 unauthorized project) — ✓ predicate implemented + unit-tested (`Authorize`/`RequireRole`); end-to-end "no retrieval executed against P3" wired by CARD-007.
+  - AC-055 (chunk project-filtering) — deferred → CARD-006/007 (needs chunks/retrieval; `TestRetrieval_FiltersToAuthorizedProject` lands there).
+  - AC-081 (no secrets in chunks/LLM) — deferred → CARD-004 (ingestion + secret scanner; `TestSecurity_NoSecretInChunksOrLLMPayloads` lands there).
+- **Deferred minors (hardening follow-up):** future-iat/`nbf` validation; minimum HMAC secret length (≥32B); `aud` claim (needed only if ADR-0010 ever moves to service-per-context); RS256 key-size floor; unify 5xx error envelope when the API contract is formalized.

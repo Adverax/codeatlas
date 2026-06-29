@@ -1,0 +1,117 @@
+version: 1
+generated_at: "2026-06-29T11:46:18Z"
+target: "branch card/002-auth-jwt-gateway (CARD-002 Auth & identity / JWT gateway)"
+overall_score: 8.5
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/platform/auth/
+    - app/server/server.go
+    - internal/platform/config/config.go
+    - meta/architecture/decisions/adr/0012-authentication-authorization-mechanism.md
+    - meta/architecture/decisions/adr/0002-organization-id-tenancy-model.md
+    - meta/architecture/decisions/adr/0003-role-model.md
+  not_reached:
+    - retrieval/ingestion contexts (not yet implemented; AC-055/056/081 deferred)
+  confidence: high
+metrics:
+  diff: { files: 12, added: 1488, removed: 1 }
+  max_fan_in: { symbol: "auth.Gateway/Configured", callers: 1 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: low
+    category: compliance
+    type: gap
+    file: internal/platform/auth/token.go
+    line: 249
+    title: "No not-before / future-iat validation"
+    description: |
+      Verify enforces exp (with leeway) and iss, but never validates nbf or rejects a
+      token whose iat is in the future. A token minted for future use is accepted early.
+    suggestion: |
+      Optionally reject claims.IssuedAt that are more than `leeway` in the future; consider
+      supporting an nbf claim.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-002
+    severity: low
+    category: compliance
+    type: gap
+    file: internal/platform/auth/token.go
+    line: 179
+    title: "No minimum HMAC secret strength for HS256"
+    description: |
+      NewVerifier/NewIssuer only require a non-empty HS256 secret; a 1-byte secret is
+      accepted. Weak shared secrets undermine HMAC security on the auth core.
+    suggestion: |
+      Enforce a minimum HS256 secret length (e.g. >= 32 bytes) in NewIssuer/NewVerifier.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: low
+    category: compliance
+    type: gap
+    file: internal/platform/auth/claims.go
+    line: 59
+    title: "No audience (aud) claim or validation"
+    description: |
+      Tokens carry no aud claim and Verify performs no audience check. Under the
+      service-per-context topology (ADR-0010) a token minted for one service is accepted
+      by any other sharing the key. Acceptable for the MVP monolith; ADR-0012 lists only
+      user_id/org_id/role claims.
+    suggestion: |
+      Consider adding an aud claim + verifier-side audience match before the service
+      topology is adopted.
+    confidence: high
+    source: model
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: app/server/server.go
+    line: 66
+    title: "Auth disabled silently when unconfigured (warn, not fail-closed)"
+    description: |
+      When no key material is configured the gateway is skipped with a Warn log and the
+      /api/ subtree is not mounted. Safe today (no protected routes exist), but a future
+      misconfigured production deploy would run without auth. Feature routes must be
+      registered only inside the Configured() branch.
+    suggestion: |
+      When later cards add protected routes, fail closed in production (refuse to start)
+      if auth is unconfigured, or gate behind an explicit allow-insecure flag.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: gap
+    file: app/server/server.go
+    line: 132
+    title: "Recover/health 500 uses a different JSON error shape than auth envelope"
+    description: |
+      recoverMiddleware and health probes emit {"status":...} while auth emits
+      {"error":{"code","message"}}. Two error contracts for the same API surface.
+    suggestion: |
+      Standardize the 5xx/error envelope across the server once an API error contract
+      is formalized.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
