@@ -1,0 +1,158 @@
+version: 1
+generated_at: "2026-06-30T07:35:21Z"
+target: "CARD-007 — card/007-answer-generation (worktree codeatlas-card-007)"
+overall_score: 7.5
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/retrieval/generation/"
+    - "internal/platform/secretmask/"
+    - "internal/retrieval/query/service.go"
+    - "internal/retrieval/httpapi/handlers.go"
+    - "app/server/server.go"
+    - "internal/platform/config/config.go"
+    - "api/openapi.yaml"
+    - "internal/observability/collector/collector.go"
+    - "internal/ingestion/secret/secret.go"
+  not_reached:
+    - "internal/platform/auth/ (Authorize internals — trusted from CARD-006)"
+  confidence: high
+metrics:
+  diff: { files: 21, added: 2227, removed: 25 }
+  tests_cover_change: true
+  hotspots: ["internal/retrieval/generation/generator.go"]
+
+root_causes:
+  - id: RC-1
+    title: "Two divergent secret-detection rulesets (ingestion vs platform/secretmask)"
+    finding_ids: [F-002]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/generation/rest.go
+    line: 65
+    title: "NFR-002 10s budget not bounded across retries / no end-to-end deadline"
+    description: |
+      Per-attempt HTTP timeout defaults to the full 10s NFR-002 budget and up to 3
+      attempts run (MaxRetries default 2) plus backoff. No overall deadline is set on
+      the request ctx (BaseContext = context.Background; neither handler nor query
+      service adds a deadline), so under provider slowness the answer path can run
+      ~30s, breaking the p95 <=10s budget. embed+retrieve+assemble+LLM also share no
+      end-to-end budget.
+    suggestion: |
+      Wrap the whole answer path in a context.WithTimeout(NFR-002 budget) and make the
+      per-attempt timeout a fraction of it so retries+backoff fit within the budget.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-002
+    severity: medium
+    category: compliance
+    type: risk
+    file: internal/platform/secretmask/secretmask.go
+    line: 49
+    title: "Duplicate, already-divergent secret ruleset violates ADR-0017 single-source-of-truth"
+    description: |
+      ADR-0017 decided to reuse the ADR-0014 ruleset as a single detection codebase
+      across ingestion and generation. secretmask reimplements the patterns instead of
+      sharing them, and the two already diverge: ingestion/secret/secret.go has
+      `certificate-block` and `basic-auth-url` (user:pass@host) rules that secretmask
+      lacks. A basic-auth URL with an embedded password is treated as a secret at
+      ingest but is NOT redacted by the query-time masker (NFR-005 under-masking).
+    suggestion: |
+      Extract the shared named ruleset + entropy fallback into platform and have BOTH
+      ingestion/secret and platform/secretmask consume it; add the missing
+      certificate/basic-auth patterns to the masker.
+    confidence: high
+    source: model
+    root_cause: RC-1
+    status: fixed
+    fixed_in: null
+  - id: F-003
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: internal/retrieval/generation/generator_test.go
+    line: 1
+    title: "No property test for INV-009 / INV-010"
+    description: |
+      engineering-standards requires a property test per invariant. INV-009 (a
+      confident answer always carries >=1 resolvable citation) and INV-010 (no fact
+      without grounding; insufficient otherwise) are covered only by example-based
+      unit tests. A property test over arbitrary llmAnswer JSON would harden the #1
+      safety invariant against regression.
+    suggestion: |
+      Add a property test: for random facts/citations/reasoning, the assembled Answer
+      either has every Fact carrying >=1 resolvable citation OR InsufficientEvidence=true.
+    confidence: high
+    source: model
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-004
+    severity: medium
+    category: ops
+    type: gap
+    file: app/server/server.go
+    line: 295
+    title: "End-to-end answer latency telemetry always 0 (NFR-002 metric blind)"
+    description: |
+      collectorTelemetry.AnswerGenerated sets only LLMLatency; AnswerLatency,
+      RetrievalLatency, RerankingLatency are left zero, so collector.answerLatency
+      histogram (the actual NFR-002 p95 metric) records 0s for every real answer. The
+      generator measures only LLM latency and the query service never emits the
+      end-to-end figure.
+    suggestion: |
+      Measure end-to-end answer latency in the query service and plumb it into
+      AnswerResult.AnswerLatency.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/httpapi/handlers.go
+    line: 196
+    title: "reasoning/assumptions serialize as null on insufficient path vs required array"
+    description: |
+      OpenAPI marks reasoning/assumptions/citations as required type:array. On the
+      insufficient-evidence answer a.Reasoning/a.Assumptions are nil and marshal to
+      JSON null, violating the schema (facts/citations are make()'d so are []).
+    suggestion: |
+      Initialize the slices to empty in toAnswer (or use make([]string,0)) so they
+      serialize as [].
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-006
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/generation/generator.go
+    line: 188
+    title: "Citation grounding checks index resolution only, not statement support"
+    description: |
+      A Fact is kept when its cited chunk index resolves; the statement text is not
+      verified against chunk content. A valid-index fact with a fabricated statement
+      surfaces as confident. This matches the card's INV-009 definition (index drop)
+      and is an inherent LLM limitation — noted as residual risk, not a contract break.
+    suggestion: |
+      Document the residual risk; consider lexical overlap heuristics post-MVP.
+    confidence: medium
+    source: inferred
+    root_cause: null
+    status: fixed
+    fixed_in: null

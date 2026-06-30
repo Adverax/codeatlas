@@ -36,6 +36,15 @@ type Options struct {
 	// for the cost_usd telemetry field (AC-072). Zero leaves cost at 0.
 	PromptCostPer1K     float64
 	CompletionCostPer1K float64
+	// Budget is a FALLBACK deadline for the generation sub-path (policy resolve +
+	// mask + LLM call + retries + backoff) applied ONLY when the caller's ctx carries
+	// no deadline (e.g. a direct unit-test call). In production the query service sets
+	// the single NFR-002 deadline at the SubmitQuestion entry (covering
+	// retrieve+assemble+generate) and the generator inherits it WITHOUT re-wrapping,
+	// so the budget is not double-shortened. The provider caps each attempt at
+	// min(callTimeout, remaining) under whichever deadline is in force. Defaults to
+	// 10s.
+	Budget time.Duration
 }
 
 func (o Options) normalized() Options {
@@ -44,6 +53,9 @@ func (o Options) normalized() Options {
 	}
 	if o.Model == "" {
 		o.Model = "gpt-4o-mini"
+	}
+	if o.Budget <= 0 {
+		o.Budget = 10 * time.Second
 	}
 	return o
 }
@@ -98,6 +110,22 @@ func New(provider Provider, policy PolicyProvider, masker Masker, tel Telemetry,
 //     resolvable citation is downgraded to the insufficient-evidence response
 //     rather than emitted as a confident answer.
 func (g *Generator) Generate(ctx context.Context, in query.GenerateInput) (query.Answer, error) {
+	// NFR-002: the WHOLE answer path is bounded by a single deadline. In production
+	// the query service sets it at the SubmitQuestion entry (covering
+	// retrieve+assemble+generate); here we INHERIT it without re-wrapping so the
+	// budget is not double-shortened. Only when the caller supplied no deadline (e.g.
+	// a direct unit-test call) do we apply the configured Budget as a fallback bound.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, g.opts.Budget)
+		defer cancel()
+	}
+	// genStart is the fallback start for the end-to-end answer latency when the
+	// caller did not stamp GenerateInput.StartedAt (e.g. unit tests). When it is
+	// set (the query service stamps it before retrieval), the reported latency
+	// spans retrieve+assemble+generate (the real NFR-002 p95 metric).
+	genStart := time.Now()
+
 	// INV-010: never call the LLM when the read path already deemed evidence
 	// insufficient (or nothing was retrieved). Stating insufficiency is deterministic
 	// and cannot hallucinate.
@@ -165,7 +193,14 @@ func (g *Generator) Generate(ctx context.Context, in query.GenerateInput) (query
 	answer.Model = resp.Model
 	answer.TokenCount = resp.TotalTokens()
 	answer.CostUSD = cost
-	g.tel.AnswerGenerated(ctx, in.ProjectID, in.QuestionID, resp.Model, llmLatency, resp.TotalTokens(), cost)
+	// End-to-end answer latency (NFR-002 p95 metric): the full retrieve+assemble+
+	// generate span when the query service stamped StartedAt, else the generate
+	// span. Never zero on a successful answer.
+	answerLatency := time.Since(genStart)
+	if !in.StartedAt.IsZero() {
+		answerLatency = time.Since(in.StartedAt)
+	}
+	g.tel.AnswerGenerated(ctx, in.ProjectID, in.QuestionID, resp.Model, llmLatency, answerLatency, resp.TotalTokens(), cost)
 	return answer, nil
 }
 

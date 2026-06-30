@@ -1,0 +1,137 @@
+version: 1
+generated_at: "2026-06-30T07:59:08Z"
+target: "branch card/007-answer-generation (CARD-007 cycle 2)"
+overall_score: 5.0
+risk_level: high
+review_lane: deep
+reviewer: forge:review
+coverage:
+  read:
+    - internal/retrieval/generation/
+    - internal/platform/secretmask/
+    - internal/retrieval/httpapi/
+    - internal/retrieval/query/service.go
+    - internal/platform/config/config.go
+    - app/server/server.go
+    - api/openapi.yaml
+    - internal/observability/collector/collector.go
+    - internal/ingestion/secret/secret.go
+  not_reached: []
+  confidence: high
+metrics:
+  diff: { files: 24, added: 2630, removed: 41 }
+  tests_cover_change: true
+  hotspots: ["internal/retrieval/generation/rest.go", "internal/platform/secretmask/secretmask.go"]
+root_causes:
+  - id: RC-1
+    title: "Block-secret rules (PEM private-key / certificate) anchor only on the BEGIN header line, so the secret body is not redacted"
+    finding_ids: [F-001]
+  - id: RC-2
+    title: "Per-attempt budget division (remaining/attemptsLeft) and the generate-only deadline scope mis-bound NFR-002"
+    finding_ids: [F-002, F-003]
+findings:
+  - id: F-001
+    severity: critical
+    category: compliance
+    type: bug
+    file: internal/platform/secretmask/secretmask.go
+    line: 67
+    title: "PEM private-key / certificate body leaks to EXT-002 under mask policy"
+    description: |
+      The private-key-block and certificate-block rules match only the
+      `-----BEGIN ... -----` header line. Mask() replaces that one line with
+      [REDACTED:...] and leaves the base64 key/cert material on the following
+      lines verbatim. Verified with an in-package probe: the body
+      `MIIEvQIBADAN...` survives masking. Under PolicyMask a private key embedded
+      in an indexed source file (test fixture, comment) is forwarded to EXT-002 —
+      the exact NFR-005 invariant the masker exists to enforce. The entropy
+      fallback does not catch it (no key=value assignment). The basic-auth-url
+      and named-token rules are fine (they match the whole value); only the two
+      multi-line block rules are broken.
+    suggestion: |
+      Match the whole PEM block and redact it entirely, e.g.
+      `(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`
+      (and the same for CERTIFICATE), replacing the full match with
+      [REDACTED:private_key] / [REDACTED:certificate].
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: fixed
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: high
+    category: tech-debt
+    type: bug
+    file: internal/retrieval/generation/rest.go
+    line: 167
+    title: "Per-attempt timeout = remaining/attemptsLeft caps the first healthy attempt at Budget/(MaxRetries+1)"
+    description: |
+      attemptTimeout divides the remaining budget by attemptsLeft, and attempt 0
+      passes attemptsLeft = total attempts. With defaults (AnswerBudget 10s,
+      MaxRetries 2 -> 3 attempts) the FIRST attempt is capped at ~3.33s even when
+      the provider is healthy. A normal 1024-token completion commonly takes
+      3-8s; such a call is aborted at 3.33s, retried (also capped, also aborted),
+      and finally surfaces a spurious 503 llm_unavailable. This breaks AC-016
+      (AnswerGenerated within 10s) and NFR-002 for any provider slower than
+      ~budget/attempts, despite being well inside the 10s budget. Only the
+      slow-but-valid case is hurt; transient 5xx fail fast so the division is
+      unnecessary for retries.
+    suggestion: |
+      Cap each attempt at min(callTimeout, remaining) rather than
+      remaining/attemptsLeft. The ctx.Err() check + backoff already guarantee the
+      total stays within budget, so the first healthy attempt can use the full
+      per-call timeout.
+    confidence: high
+    source: static
+    root_cause: RC-2
+    status: fixed
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-003
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/generation/generator.go
+    line: 113
+    title: "Budget wraps only Generate, not retrieve+assemble; doc claims WHOLE answer path"
+    description: |
+      context.WithTimeout(Budget) is applied inside Generate, after retrieval and
+      assembly have already run in the query service. The Options.Budget doc and
+      the generator comment claim the budget bounds the "WHOLE answer path
+      (... + assemble)", but the real end-to-end SubmitQuestion latency =
+      embed+retrieve (embedding CallTimeout default 30s) + assemble + up-to-10s
+      generate. So total wall-clock can exceed the 10s NFR-002 p95 even though the
+      generate budget "passed", and the answer_latency metric (correctly measured
+      from StartedAt) will show it. Intent<->reality drift plus a real NFR-002
+      gap.
+    suggestion: |
+      Either set the single deadline at the SubmitQuestion entry (covering
+      retrieve+assemble+generate) sized to AnswerBudget, or correct the doc to say
+      the budget bounds only the generation sub-path and document the separate
+      retrieval budget.
+    confidence: medium
+    source: static
+    root_cause: RC-2
+    status: fixed
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-004
+    severity: low
+    category: compliance
+    type: gap
+    file: internal/platform/secretmask/secretmask.go
+    line: 77
+    title: "Token-only URL userinfo (https://token@host) not redacted"
+    description: |
+      basicAuthRe requires a colon (user:pass). A bare opaque credential in the
+      userinfo (https://OPAQUETOKEN@host) is not redacted. This is at parity with
+      the ingestion basic-auth-url rule (same limitation), so it is not a
+      regression, but it is a residual under-mask for opaque bearer tokens carried
+      in a URL when they are not also matched by a named-token rule.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+    dismissed_reason: null

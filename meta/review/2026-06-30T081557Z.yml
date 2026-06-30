@@ -1,0 +1,75 @@
+version: 1
+generated_at: "2026-06-30T08:15:57Z"
+target: "CARD-007 (card/007-answer-generation) — FINAL review cycle 3/3"
+overall_score: 9.0
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/platform/secretmask/"
+    - "internal/retrieval/generation/"
+    - "internal/retrieval/query/service.go"
+    - "internal/retrieval/httpapi/handlers.go"
+    - "internal/platform/config/config.go"
+    - "app/server/server.go"
+    - "api/openapi.yaml"
+    - "internal/ingestion/secret/secret.go (parity reference)"
+  not_reached: []
+  confidence: high
+metrics:
+  diff: { files: 21, added: 2227, removed: 25 }
+  tests_cover_change: true
+  hotspots: ["internal/platform/secretmask/secretmask.go"]
+  cochange_missing: []
+  checks: { build: pass, vet: pass, archcheck: pass, scoped_tests: pass }
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/platform/config/config.go
+    line: 164
+    title: "Stale timeout doc-comments describe the pre-fix per-attempt math"
+    description: |
+      LLMConfig.CallTimeout (l.164-166) and AnswerBudget (l.169-173) still say the
+      provider "bounds each attempt to a fraction of the remaining AnswerBudget" and
+      "divides the remaining budget across the attempts still to run". The cycle-2 fix
+      replaced that with min(callTimeout, remaining) (rest.go attemptTimeout, l.194-208),
+      explicitly NOT divided across attempts. Doc-only intent/reality drift; the code is
+      correct.
+    suggestion: |
+      Update both comments to state the attempt cap is min(callTimeout, remaining-budget),
+      not a per-attempt fraction.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: info
+    category: tech-debt
+    type: risk
+    file: internal/platform/secretmask/secretmask.go
+    line: 92
+    title: "Fail-safe PEM regex over-redacts to EOF on an unterminated BEGIN"
+    description: |
+      The RE2 fail-safe `-----BEGIN ...PRIVATE KEY-----.*` (and the CERTIFICATE peer)
+      consumes to end-of-input when no END marker follows. This is the intended,
+      leak-free behaviour for a key split at a chunk boundary, but a benign mention of a
+      PEM BEGIN header without a matching END (doc/fixture) would wipe all following
+      prompt content. Accepted safety-over-fidelity trade-off; never leaks.
+    suggestion: |
+      Acceptable as-is. If answer fidelity regressions appear, consider bounding the
+      fail-safe span (e.g. to the end of the enclosing chunk).
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

@@ -58,6 +58,11 @@ type GenerateInput struct {
 	Context              assembly.AssembledContext
 	Conversation         []Turn
 	InsufficientEvidence bool
+	// StartedAt is the wall-clock moment the SubmitQuestion answer path began
+	// (before retrieval). The generator uses it to report the end-to-end answer
+	// latency (retrieve+assemble+generate) for the NFR-002 p95 metric. Zero when
+	// unset (the generator then measures only its own span).
+	StartedAt time.Time
 }
 
 // Citation is a COMP-023 citation record grounding a factual claim in a retrieved
@@ -118,6 +123,12 @@ type Options struct {
 	SufficiencyThreshold float64
 	// MaxTurns is the conversation sliding-window size (FR-023).
 	MaxTurns int
+	// AnswerBudget bounds the WHOLE answer path (retrieve + assemble + generate,
+	// including the LLM retries/backoff) with a single deadline set at SubmitQuestion
+	// entry, so end-to-end wall-clock holds the NFR-002 p95 (<= 10s) regardless of the
+	// embedding/LLM sub-timeouts. Only applied when a Generator is configured (the
+	// read-path-only deployment is not answer-bounded). Defaults to 10s.
+	AnswerBudget time.Duration
 }
 
 func (o Options) normalized() Options {
@@ -129,6 +140,9 @@ func (o Options) normalized() Options {
 	}
 	if o.MaxTurns <= 0 {
 		o.MaxTurns = DefaultMaxTurns
+	}
+	if o.AnswerBudget <= 0 {
+		o.AnswerBudget = 10 * time.Second
 	}
 	return o
 }
@@ -268,6 +282,22 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 	questionID := uuid.NewString()
 	s.obs.QuestionSubmitted(ctx, in.ProjectID, questionID)
 
+	// answerStart anchors the end-to-end answer latency (NFR-002 p95): it spans the
+	// whole answer path (retrieve+assemble+generate) and is handed to the generator
+	// so the answer_latency histogram records the real figure, not 0.
+	answerStart := time.Now()
+
+	// NFR-002: bound the WHOLE answer path (retrieve+assemble+generate) with a single
+	// deadline set HERE, at the answer-path entry, so total wall-clock cannot exceed
+	// the budget even though embedding/LLM carry their own larger sub-timeouts. Only
+	// when a generator is configured; the read-path-only deployment (no LLM) is not
+	// answer-bounded. The generator inherits this deadline (no double-wrapping).
+	if s.gen != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.opts.AnswerBudget)
+		defer cancel()
+	}
+
 	// Serialize the load->mutate->save cycle for this session so concurrent
 	// questions on the same (project, session) cannot race or drop a turn.
 	release := s.sessions.acquire(convKey(sessionID, in.ProjectID))
@@ -317,6 +347,7 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 			Context:              assembled,
 			Conversation:         conv.Turns(),
 			InsufficientEvidence: insufficient,
+			StartedAt:            answerStart,
 		})
 		if gerr != nil {
 			return SubmitQuestionResult{}, fmt.Errorf("query: generate answer: %w", gerr)

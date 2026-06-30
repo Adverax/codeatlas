@@ -235,6 +235,7 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 				Model:       cfg.LLM.Model,
 				MaxTokens:   cfg.LLM.MaxTokens,
 				Temperature: cfg.LLM.Temperature,
+				Budget:      cfg.LLM.AnswerBudget,
 			},
 		)
 		if gerr != nil {
@@ -251,7 +252,11 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 		assembler,
 		col,
 		gen,
-		query.Options{},
+		query.Options{
+			// NFR-002: bound the whole answer path (retrieve+assemble+generate) by the
+			// configured answer budget, set once at the SubmitQuestion entry.
+			AnswerBudget: cfg.LLM.AnswerBudget,
+		},
 	)
 }
 
@@ -296,13 +301,14 @@ func (t collectorTelemetry) LLMCall(ctx context.Context, projectID, model string
 	})
 }
 
-func (t collectorTelemetry) AnswerGenerated(ctx context.Context, projectID, questionID, model string, llmLatency time.Duration, tokenCount int, costUSD float64) {
+func (t collectorTelemetry) AnswerGenerated(ctx context.Context, projectID, questionID, model string, llmLatency, answerLatency time.Duration, tokenCount int, costUSD float64) {
 	t.col.AnswerGenerated(ctx, projectID, collector.AnswerResult{
-		QuestionID: questionID,
-		Model:      model,
-		LLMLatency: llmLatency,
-		TokenCount: tokenCount,
-		CostUSD:    costUSD,
+		QuestionID:    questionID,
+		Model:         model,
+		LLMLatency:    llmLatency,
+		AnswerLatency: answerLatency,
+		TokenCount:    tokenCount,
+		CostUSD:       costUSD,
 	})
 }
 

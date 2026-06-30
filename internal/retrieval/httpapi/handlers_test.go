@@ -94,8 +94,10 @@ func TestSubmitQuestion_OK(t *testing.T) {
 	}
 }
 
-// TestSubmitQuestion_Unauthorized covers the 401 path: no principal in context.
-func TestSubmitQuestion_Unauthorized(t *testing.T) {
+// TestRetrieval_RejectsUnauthenticatedRequest covers FR-019: a request with NO
+// principal in context (no JWT / no auth) is rejected with 401 before any
+// retrieval or generation is performed.
+func TestRetrieval_RejectsUnauthenticatedRequest(t *testing.T) {
 	h := newHandler(t)
 	rec := do(t, h, nil, "proj-1", map[string]string{"question": "q"})
 	if rec.Code != http.StatusUnauthorized {
@@ -103,9 +105,10 @@ func TestSubmitQuestion_Unauthorized(t *testing.T) {
 	}
 }
 
-// TestSubmitQuestion_Forbidden covers the 403 path: principal scoped to a
-// different project (FR-019).
-func TestSubmitQuestion_Forbidden(t *testing.T) {
+// TestRetrieval_DeniesAccessToUnauthorizedProject covers FR-019: a principal
+// scoped to a different project than the path project_id is rejected with 403
+// before any retrieval or generation is performed.
+func TestRetrieval_DeniesAccessToUnauthorizedProject(t *testing.T) {
 	h := newHandler(t)
 	rec := do(t, h, viewer("other-proj"), "proj-1", map[string]string{"question": "q"})
 	if rec.Code != http.StatusForbidden {

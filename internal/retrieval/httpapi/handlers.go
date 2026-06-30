@@ -193,11 +193,22 @@ func toAnswer(a *query.Answer) *answerBody {
 	for _, f := range a.Facts {
 		facts = append(facts, fact{Statement: f.Statement, Citations: toCitations(f.Citations)})
 	}
+	// The OpenAPI Answer schema marks reasoning/assumptions as required arrays. nil
+	// slices marshal to JSON null (a schema violation, e.g. on the insufficient
+	// path), so coerce them to empty non-nil slices.
+	reasoning := a.Reasoning
+	if reasoning == nil {
+		reasoning = []string{}
+	}
+	assumptions := a.Assumptions
+	if assumptions == nil {
+		assumptions = []string{}
+	}
 	return &answerBody{
 		Text:                 a.Text,
 		Facts:                facts,
-		Reasoning:            a.Reasoning,
-		Assumptions:          a.Assumptions,
+		Reasoning:            reasoning,
+		Assumptions:          assumptions,
 		Citations:            toCitations(a.Citations),
 		InsufficientEvidence: a.InsufficientEvidence,
 		Model:                a.Model,

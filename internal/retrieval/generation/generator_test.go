@@ -2,10 +2,13 @@ package generation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
@@ -37,6 +40,22 @@ func (f *fakeProvider) Complete(_ context.Context, req CompletionRequest) (Compl
 }
 
 func (f *fakeProvider) callCount() int { return int(atomic.LoadInt32(&f.calls)) }
+
+// slowProvider blocks until either its delay elapses or the (budget-bounded) ctx is
+// cancelled, modelling a slow EXT-002 provider for the NFR-002 budget test.
+type slowProvider struct {
+	delay time.Duration
+	resp  CompletionResponse
+}
+
+func (s *slowProvider) Complete(ctx context.Context, _ CompletionRequest) (CompletionResponse, error) {
+	select {
+	case <-ctx.Done():
+		return CompletionResponse{}, &UnavailableError{Body: ctx.Err().Error()}
+	case <-time.After(s.delay):
+		return s.resp, nil
+	}
+}
 
 func chunk(id, path, content string, start, end int, sym string) assembly.ContextChunk {
 	return assembly.ContextChunk{
@@ -149,10 +168,12 @@ func TestAnswer_MarksUnconfirmedAssumptionsExplicitly(t *testing.T) {
 	}
 }
 
-// TestGenerate_InsufficientEvidenceNoLLMCall covers AC-017/AC-023/AC-024: when the
-// read path flags insufficient evidence, no LLM call is made and the response
-// states it cannot confirm — no fabrication.
-func TestGenerate_InsufficientEvidenceNoLLMCall(t *testing.T) {
+// TestInsufficientEvidence_ExplicitStatement covers INV-010/AC-017/AC-023/AC-024:
+// when retrieved evidence is below the sufficiency threshold (or the read path flags
+// InsufficientEvidence), the answer carries an EXPLICIT "cannot confirm from the
+// indexed sources" statement (InsufficientEvidence=true, no fabricated facts), and
+// NO LLM call is made.
+func TestInsufficientEvidence_ExplicitStatement(t *testing.T) {
 	p := &fakeProvider{content: `{"facts":[{"statement":"x","citations":[1]}]}`}
 	g := newGen(t, p, nil)
 	in := inputWith(chunk("c1", "f.go", "code", 1, 2, ""))
@@ -219,9 +240,12 @@ func TestGenerate_LLMUnavailablePropagates(t *testing.T) {
 	}
 }
 
-// TestGenerate_UnparseableOutputDowngrades: a model that returns prose (not JSON)
-// must not leak unsourced text; it downgrades to insufficient.
-func TestGenerate_UnparseableOutputDowngrades(t *testing.T) {
+// TestInsufficientEvidence_NoHallucinationUnderPressure is the adversarial
+// no-hallucination case (INV-010/FR-008): given an LLM that returns confident
+// prose with facts citing non-existent chunk indices (or unparseable output that
+// cannot be grounded), the assembled answer does NOT surface those as facts — it
+// downgrades to insufficient-evidence so no hallucinated/unsourced claim escapes.
+func TestInsufficientEvidence_NoHallucinationUnderPressure(t *testing.T) {
 	p := &fakeProvider{content: "Sure! The answer is definitely in foo.go (which does not exist)."}
 	g := newGen(t, p, nil)
 	ans, err := g.Generate(context.Background(), inputWith(chunk("c1", "f.go", "code", 1, 2, "")))
@@ -257,4 +281,144 @@ func TestGenerate_TelemetryAndCost(t *testing.T) {
 	if ans.CostUSD < 0.039 || ans.CostUSD > 0.041 {
 		t.Fatalf("cost = %f, want ~0.04", ans.CostUSD)
 	}
+}
+
+// TestGenerate_AnswerBudgetBounded covers NFR-002: the generator wraps the whole
+// answer path in a single budget deadline, so a slow provider is aborted at the
+// budget and Generate never exceeds it (even before per-attempt retries).
+func TestGenerate_AnswerBudgetBounded(t *testing.T) {
+	p := &slowProvider{delay: 5 * time.Second} // far exceeds the budget
+	g, err := New(p, nil, nil, nil, Options{Model: "fake-model", Budget: 120 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	start := time.Now()
+	_, gerr := g.Generate(context.Background(), inputWith(chunk("c1", "f.go", "code", 1, 2, "")))
+	elapsed := time.Since(start)
+
+	var ue *UnavailableError
+	if !errors.As(gerr, &ue) {
+		t.Fatalf("want *UnavailableError when the budget aborts a slow provider, got %v", gerr)
+	}
+	if elapsed > 120*time.Millisecond+250*time.Millisecond {
+		t.Fatalf("answer path %s exceeded the NFR-002 budget", elapsed)
+	}
+}
+
+// TestGenerate_MaskRedactsBasicAuthURL covers the ingestion-parity basic-auth-url
+// gap (F-002/NFR-005): a credentialed URL embedded in a chunk is redacted before it
+// reaches the EXT-002 payload under the mask policy.
+func TestGenerate_MaskRedactsBasicAuthURL(t *testing.T) {
+	p := &fakeProvider{content: `{"facts":[{"statement":"clones the repo","citations":[1]}]}`}
+	g := newGen(t, p, fixedPolicy{p: PolicyMask})
+
+	in := inputWith(chunk("c1", "internal/git/clone.go",
+		"remote := \"https://user:s3cr3t@host/x\"", 1, 5, "clone"))
+	if _, err := g.Generate(context.Background(), in); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	for _, m := range p.lastReq.Messages {
+		if strings.Contains(m.Content, "s3cr3t") || strings.Contains(m.Content, "user:s3cr3t") {
+			t.Fatalf("basic-auth credentials reached the EXT-002 payload (NFR-005 breach): %q", m.Content)
+		}
+	}
+}
+
+// TestGenerate_GroundingInvariantProperty is the property test for INV-009/INV-010
+// (F-003): for a deterministically varied space of LLM answers (fact count, citation
+// indices incl. out-of-range/empty/duplicate, reasoning/assumptions presence) and a
+// small set of retrieved chunks, the assembled Answer ALWAYS satisfies one of:
+//   - every Fact carries >=1 citation that resolves to a real retrieved chunk AND
+//     the answer is not flagged insufficient (INV-009), OR
+//   - InsufficientEvidence == true with NO fabricated facts and NO citations (INV-010).
+func TestGenerate_GroundingInvariantProperty(t *testing.T) {
+	for seed := 0; seed < 240; seed++ {
+		seed := seed
+		nChunks := seed % 4         // 0..3 (0 exercises the empty-context path)
+		nFacts := (seed / 4) % 4    // 0..3
+		chunks := make([]assembly.ContextChunk, 0, nChunks)
+		ids := make(map[string]bool, nChunks)
+		for i := 0; i < nChunks; i++ {
+			id := fmt.Sprintf("c%d", i+1)
+			ids[id] = true
+			chunks = append(chunks, chunk(id, fmt.Sprintf("f%d.go", i+1), "code", 1, 2, ""))
+		}
+
+		type pFact struct {
+			Statement string `json:"statement"`
+			Citations []int  `json:"citations"`
+		}
+		type pAns struct {
+			Facts       []pFact  `json:"facts"`
+			Reasoning   []string `json:"reasoning"`
+			Assumptions []string `json:"assumptions"`
+		}
+		var ans pAns
+		for j := 0; j < nFacts; j++ {
+			f := pFact{Statement: fmt.Sprintf("fact-%d-%d", seed, j)}
+			valid := (j % maxInt(nChunks, 1)) + 1 // a 1-based index into chunks (valid iff nChunks>0)
+			switch (seed + j) % 5 {
+			case 0:
+				f.Citations = nil // empty
+			case 1:
+				f.Citations = []int{99} // out of range
+			case 2:
+				f.Citations = []int{valid}
+			case 3:
+				f.Citations = []int{valid, valid} // duplicate
+			case 4:
+				f.Citations = []int{99, valid, -1} // mix incl. invalid
+			}
+			ans.Facts = append(ans.Facts, f)
+		}
+		if seed%2 == 0 {
+			ans.Reasoning = []string{"some inference"}
+		}
+		if seed%3 == 0 {
+			ans.Assumptions = []string{"some assumption"}
+		}
+		body, err := json.Marshal(ans)
+		if err != nil {
+			t.Fatalf("seed %d: marshal: %v", seed, err)
+		}
+
+		p := &fakeProvider{content: string(body)}
+		g := newGen(t, p, nil)
+		got, gerr := g.Generate(context.Background(), inputWith(chunks...))
+		if gerr != nil {
+			t.Fatalf("seed %d: Generate: %v", seed, gerr)
+		}
+
+		if got.InsufficientEvidence {
+			// INV-010: insufficient => no fabricated facts, no citations.
+			if len(got.Facts) != 0 {
+				t.Fatalf("seed %d: insufficient answer carries %d facts", seed, len(got.Facts))
+			}
+			if len(got.Citations) != 0 {
+				t.Fatalf("seed %d: insufficient answer carries %d citations", seed, len(got.Citations))
+			}
+			continue
+		}
+		// INV-009: a confident answer => >=1 citation and every fact resolves.
+		if len(got.Citations) == 0 {
+			t.Fatalf("seed %d: confident answer has no citations (INV-009)", seed)
+		}
+		for _, f := range got.Facts {
+			if len(f.Citations) == 0 {
+				t.Fatalf("seed %d: fact %q has no citation (INV-009)", seed, f.Statement)
+			}
+			for _, c := range f.Citations {
+				if !ids[c.ChunkID] {
+					t.Fatalf("seed %d: fact cites unknown chunk %q (not a retrieved chunk)", seed, c.ChunkID)
+				}
+			}
+		}
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

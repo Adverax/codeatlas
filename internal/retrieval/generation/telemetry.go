@@ -15,12 +15,12 @@ import (
 // LLM-unavailable, policy-denied, or insufficient-evidence paths.
 type Telemetry interface {
 	LLMCall(ctx context.Context, projectID, model string, maxTokens int, temperature float64, promptChars int)
-	AnswerGenerated(ctx context.Context, projectID, questionID, model string, llmLatency time.Duration, tokenCount int, costUSD float64)
+	AnswerGenerated(ctx context.Context, projectID, questionID, model string, llmLatency, answerLatency time.Duration, tokenCount int, costUSD float64)
 }
 
 // noopTelemetry is used when no Telemetry is supplied.
 type noopTelemetry struct{}
 
 func (noopTelemetry) LLMCall(context.Context, string, string, int, float64, int) {}
-func (noopTelemetry) AnswerGenerated(context.Context, string, string, string, time.Duration, int, float64) {
+func (noopTelemetry) AnswerGenerated(context.Context, string, string, string, time.Duration, time.Duration, int, float64) {
 }

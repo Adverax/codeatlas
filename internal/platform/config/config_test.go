@@ -158,6 +158,10 @@ func TestValidate_PositiveConstraints(t *testing.T) {
 		{"hybrid vector weight above one", func(c *Config) { c.Search.HybridVectorWeight = 1.5 }},
 		{"zero hybrid identifier weight", func(c *Config) { c.Search.HybridIdentifierVectorWeight = 0 }},
 		{"negative hybrid identifier weight", func(c *Config) { c.Search.HybridIdentifierVectorWeight = -0.2 }},
+		{"zero llm call timeout", func(c *Config) { c.LLM.CallTimeout = 0 }},
+		{"zero llm answer budget", func(c *Config) { c.LLM.AnswerBudget = 0 }},
+		{"zero llm max tokens", func(c *Config) { c.LLM.MaxTokens = 0 }},
+		{"negative llm max retries", func(c *Config) { c.LLM.MaxRetries = -1 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

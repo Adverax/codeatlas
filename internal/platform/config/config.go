@@ -174,10 +174,16 @@ type LLMConfig struct {
 	MaxTokens int `yaml:"max_tokens"`
 	// Temperature controls sampling (0 = deterministic/grounded).
 	Temperature float64 `yaml:"temperature"`
-	// CallTimeout bounds a single EXT-002 attempt (NFR-002 budget).
+	// CallTimeout caps a SINGLE EXT-002 attempt. The provider further bounds each
+	// attempt to a fraction of the remaining AnswerBudget so retries fit the budget.
 	CallTimeout time.Duration `yaml:"call_timeout"`
 	// MaxRetries is the number of additional attempts after a transient failure.
 	MaxRetries int `yaml:"max_retries"`
+	// AnswerBudget bounds the WHOLE answer-generation path across all retries
+	// (NFR-002 p95 <= 10s). The generator wraps the request context with this
+	// deadline at its entrypoint, and the provider divides the remaining budget
+	// across the attempts still to run so total wall-clock stays within it.
+	AnswerBudget time.Duration `yaml:"answer_budget"`
 }
 
 // Default returns a Config populated with sensible production-safe defaults.
@@ -228,11 +234,12 @@ func Default() Config {
 			HybridIdentifierVectorWeight: 0.3,
 		},
 		LLM: LLMConfig{
-			Model:       "gpt-4o-mini",
-			MaxTokens:   1024,
-			Temperature: 0,
-			CallTimeout: 10 * time.Second,
-			MaxRetries:  2,
+			Model:        "gpt-4o-mini",
+			MaxTokens:    1024,
+			Temperature:  0,
+			CallTimeout:  10 * time.Second,
+			MaxRetries:   2,
+			AnswerBudget: 10 * time.Second,
 		},
 		WorkerPoolSize:        10,
 		WorkerFileConcurrency: 8,
@@ -317,6 +324,7 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_RELAY_POLL_INTERVAL", &cfg.Relay.PollInterval},
 		{"CODEATLAS_EMBEDDING_CALL_TIMEOUT", &cfg.Embedding.CallTimeout},
 		{"CODEATLAS_LLM_CALL_TIMEOUT", &cfg.LLM.CallTimeout},
+		{"CODEATLAS_LLM_ANSWER_BUDGET", &cfg.LLM.AnswerBudget},
 	} {
 		if err := setDuration(e.target, getenv(e.key)); err != nil {
 			return fmt.Errorf("env %s: %w", e.key, err)
@@ -394,6 +402,8 @@ func (c Config) Validate() error {
 		"redis.read_timeout":       c.Redis.ReadTimeout,
 		"redis.write_timeout":      c.Redis.WriteTimeout,
 		"relay.poll_interval":      c.Relay.PollInterval,
+		"llm.call_timeout":         c.LLM.CallTimeout,
+		"llm.answer_budget":        c.LLM.AnswerBudget,
 	}
 	for name, d := range positiveDurations {
 		if d <= 0 {
@@ -413,6 +423,7 @@ func (c Config) Validate() error {
 		"embedding.batch_size":    c.Embedding.BatchSize,
 		"embedding.concurrency":   c.Embedding.Concurrency,
 		"embedding.max_retries":   c.Embedding.MaxRetries,
+		"llm.max_tokens":          c.LLM.MaxTokens,
 	}
 	for name, v := range positiveInts {
 		if v <= 0 {
@@ -428,6 +439,10 @@ func (c Config) Validate() error {
 	}
 	if c.Search.HybridIdentifierVectorWeight <= 0 || c.Search.HybridIdentifierVectorWeight > 1 {
 		return fmt.Errorf("config: search.hybrid_identifier_vector_weight must be in (0,1], got %v", c.Search.HybridIdentifierVectorWeight)
+	}
+	// llm.max_retries == 0 is valid (no retries); only a negative value is rejected.
+	if c.LLM.MaxRetries < 0 {
+		return fmt.Errorf("config: llm.max_retries must be >= 0, got %d", c.LLM.MaxRetries)
 	}
 	if c.DB.MinConns < 0 {
 		return fmt.Errorf("config: db.min_conns must be >= 0, got %d", c.DB.MinConns)

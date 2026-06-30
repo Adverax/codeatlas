@@ -22,12 +22,13 @@ import (
 // retried up to MaxRetries with exponential backoff. A non-transient 4xx fails
 // fast. Exhausting retries yields a *UnavailableError so the caller maps to 503.
 type RESTProvider struct {
-	endpoint   string
-	apiKey     string
-	model      string
-	maxRetries int
-	backoff    time.Duration
-	client     *http.Client
+	endpoint    string
+	apiKey      string
+	model       string
+	maxRetries  int
+	backoff     time.Duration
+	callTimeout time.Duration
+	client      *http.Client
 }
 
 // RESTOptions configures the REST LLM adapter.
@@ -38,8 +39,10 @@ type RESTOptions struct {
 	APIKey string
 	// Model is the LLM model identifier.
 	Model string
-	// Timeout bounds a SINGLE attempt's HTTP round trip (NFR-002 budget). Defaults
-	// to 10s when <= 0.
+	// Timeout caps a SINGLE attempt's HTTP round trip at min(Timeout, remaining),
+	// where remaining is the time left until the overall ctx deadline (the NFR-002
+	// answer budget set on the answer path). A healthy attempt gets the full Timeout;
+	// retries simply stop once the deadline is near. Defaults to 10s when <= 0.
 	Timeout time.Duration
 	// MaxRetries is the number of additional attempts after a transient failure.
 	// Defaults to 2 (3 attempts total). The retries plus their backoff stay within
@@ -82,12 +85,13 @@ func NewRESTProvider(opts RESTOptions) (*RESTProvider, error) {
 		backoff = 100 * time.Millisecond
 	}
 	return &RESTProvider{
-		endpoint:   opts.Endpoint,
-		apiKey:     opts.APIKey,
-		model:      opts.Model,
-		maxRetries: maxRetries,
-		backoff:    backoff,
-		client:     client,
+		endpoint:    opts.Endpoint,
+		apiKey:      opts.APIKey,
+		model:       opts.Model,
+		maxRetries:  maxRetries,
+		backoff:     backoff,
+		callTimeout: timeout,
+		client:      client,
 	}, nil
 }
 
@@ -145,12 +149,26 @@ func (p *RESTProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 			delay := p.backoff << (attempt - 1)
 			select {
 			case <-ctx.Done():
-				return CompletionResponse{}, &UnavailableError{Body: ctx.Err().Error()}
+				return CompletionResponse{}, unavailableFrom(lastErr, ctx.Err())
 			case <-time.After(delay):
 			}
 		}
 
-		resp, transient, err := p.doOnce(ctx, model, body)
+		// NFR-002: stop once the overall deadline (set by the generator) is reached
+		// so retries cannot push total wall-clock past the budget.
+		if err := ctx.Err(); err != nil {
+			return CompletionResponse{}, unavailableFrom(lastErr, err)
+		}
+
+		// Bound this attempt to min(callTimeout, remaining budget): a single healthy
+		// attempt gets the FULL per-call timeout (it is not pre-divided across
+		// retries), so a normal slow-but-valid completion inside the overall budget is
+		// not aborted. The ctx.Err() check above plus the backoff wait already keep the
+		// TOTAL wall-clock within the budget — retries simply stop once the deadline is
+		// near (NFR-002/AC-016).
+		attemptCtx, cancel := context.WithTimeout(ctx, p.attemptTimeout(ctx))
+		resp, transient, err := p.doOnce(attemptCtx, model, body)
+		cancel()
 		if err == nil {
 			return resp, nil
 		}
@@ -164,6 +182,42 @@ func (p *RESTProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 		return CompletionResponse{}, ue
 	}
 	return CompletionResponse{}, &UnavailableError{Body: lastErr.Error()}
+}
+
+// attemptTimeout returns the deadline to apply to a single attempt: the configured
+// per-attempt callTimeout, capped only by the time remaining until the overall ctx
+// deadline (NFR-002). It is NOT divided across the remaining attempts, so a healthy
+// slow call gets the full callTimeout (or whatever budget remains) instead of being
+// truncated at budget/attempts; the caller's pre-attempt ctx.Err() check and the
+// inter-attempt backoff keep the TOTAL within the overall budget. When ctx has no
+// deadline the configured callTimeout governs unchanged.
+func (p *RESTProvider) attemptTimeout(ctx context.Context) time.Duration {
+	timeout := p.callTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return timeout
+	}
+	remaining := time.Until(dl)
+	if remaining < timeout {
+		return remaining
+	}
+	return timeout
+}
+
+// unavailableFrom maps an exhausted/aborted retry loop onto a *UnavailableError,
+// preferring the last provider error's detail and falling back to the context
+// cause (deadline/cancel).
+func unavailableFrom(lastErr, ctxErr error) *UnavailableError {
+	if ue, ok := lastErr.(*UnavailableError); ok {
+		return ue
+	}
+	if lastErr != nil {
+		return &UnavailableError{Body: lastErr.Error()}
+	}
+	return &UnavailableError{Body: ctxErr.Error()}
 }
 
 // doOnce performs a single attempt. The second return reports whether the failure

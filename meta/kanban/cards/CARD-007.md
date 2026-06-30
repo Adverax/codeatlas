@@ -177,3 +177,16 @@ Built the Answer Generator / LLM ACL and wired it into the CARD-006 Generator se
 **Out of scope (noted):** FR-025 is a UI panel (`TestUI_*`); the frontend does not exist. This card exposes the citation records inside the answer response (the data the panel needs); a standalone source-view endpoint (AC-074/075/076) is deferred to the UI sprint (card UI pending: true). Conversation/answer state kept in the existing in-memory store (no migration 0008 needed; no AC required DB persistence).
 
 **Results:** `go build ./...` + `-tags=integration` ✓; `go vet ./...` ✓; `go test ./...` ✓; `go test -race ./internal/retrieval/...` ✓; `make archcheck` ✓ (no cross-context imports; CTX-002 ingestion never imported); golangci-lint ✓ (0 issues) on the new packages. New unit/contract tests: answer split, citation enforcement (INV-009), insufficient-evidence (INV-010), deny short-circuit, mask redaction (no secret in EXT-002 payload), REST retry/timeout/4xx-fail-fast, endpoint contract (answer+citations / insufficient / llm_unavailable / llm_policy_denied), NFR-002 p95 budget harness.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/retrieval/... ./internal/platform/secretmask/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — safety invariants (no fabrication, no secret to EXT-002, no deny-call, no log leak) PASSED. 4 important: NFR-002 budget unbounded across retries; secretmask under-masks vs ingestion (basic-auth-url, certificate-block); no property test for INV-009/010; AnswerLatency telemetry always 0. → fix.
+- **Review 2/3 — 5.0** — the fix INTRODUCED a CRITICAL: PEM private-key/certificate BODY leaked to EXT-002 under mask policy (header-only redaction); +2 important (per-attempt timeout truncated healthy calls; budget scoped only to Generate). → fix.
+- **Review 3/3 — 9.0** — CRITICAL resolved (whole-block PEM redaction + truncated-key EOF fail-safe; all PEM variants covered) and both important resolved (per-attempt = min(callTimeout,remaining); single whole-path budget at SubmitQuestion). All safety invariants regression-swept clean.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS (non-UI) — 12 named tests green (FR-006/007/008 answer + facts/reasoning/assumptions + insufficient-evidence/no-hallucination; FR-019 retrieval authz 401/403/project-filter; LLM-unavailable→503).
+- **UI pending (FR-025):** TestUI_CitationPanelShowsFilePathAndHighlightedLines / DeniesSourceViewForUnauthorizedProject / HandlesDeletedSourceFileGracefully (AC-074/075/076) require a frontend that does not exist — deferred to the UI sprint. Citation records (file/line/symbol/commit) ARE in the answer response (the data the panel needs).
+- **Deferred minors (follow-up):** correct the stale CallTimeout/AnswerBudget doc comments; consolidate secretmask + internal/ingestion/secret into one shared ruleset (ADR-0017 single-source-of-truth).

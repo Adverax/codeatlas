@@ -13,6 +13,14 @@
 // high-entropy assignment fallback) and returns the redacted text. The matched
 // secret value is replaced with an opaque placeholder and is never returned to the
 // caller, logged, or otherwise retained.
+//
+// ADR-0017 SINGLE SOURCE OF TRUTH: this package is intended to be the SHARED
+// secret-detection ruleset for the whole platform. Its named patterns and entropy
+// fallback are kept at parity with the ingestion scanner (internal/ingestion/secret)
+// so a secret excluded at ingest is also redacted at query time before any EXT-002
+// call (NFR-005). DRY FOLLOW-UP (out of scope for CARD-007): refactor
+// internal/ingestion/secret to consume this ruleset instead of maintaining a second
+// copy, eliminating the duplication that lets the two drift.
 package secretmask
 
 import (
@@ -26,11 +34,12 @@ import (
 type Kind string
 
 const (
-	KindAPIKey     Kind = "api_key"
-	KindPrivateKey Kind = "private_key"
-	KindPassword   Kind = "password"
-	KindToken      Kind = "token"
-	KindSecret     Kind = "secret"
+	KindAPIKey      Kind = "api_key"
+	KindPrivateKey  Kind = "private_key"
+	KindPassword    Kind = "password"
+	KindToken       Kind = "token"
+	KindCertificate Kind = "certificate"
+	KindSecret      Kind = "secret"
 )
 
 // Finding records a single redaction: only the classification, never the value.
@@ -55,9 +64,50 @@ var rules = []rule{
 	{KindAPIKey, regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`)},
 	{KindAPIKey, regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b`)},
 	{KindAPIKey, regexp.MustCompile(`\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b`)},
-	{KindPrivateKey, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)},
 	{KindToken, regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
 }
+
+// blockRules redact a WHOLE multi-line PEM block (private key / certificate) in a
+// single match so the entire base64 body — not just the `-----BEGIN ... -----`
+// header line — is consumed and replaced (NFR-005). They MUST run before the
+// line/value-oriented rules so the span is redacted first and no body line can
+// slip through.
+//
+// Each kind has two forms, applied in order:
+//   - terminated: a complete `BEGIN ... END` block (non-greedy so adjacent blocks
+//     do not coalesce);
+//   - fail-safe: an UNTERMINATED `BEGIN` with no matching `END` (e.g. a key cut at
+//     a chunk boundary) — redact from the BEGIN marker to end-of-input, so a
+//     partial key body can never be forwarded. (RE2 has no lookahead, so the
+//     fail-safe consumes to EOF rather than stopping before a following BEGIN; this
+//     only ever over-redacts, never leaks.)
+//
+// The terminated form precedes the fail-safe form: a well-formed block is consumed
+// exactly to its END first, leaving only a genuinely unterminated BEGIN for the
+// fail-safe pass. Parity with internal/ingestion/secret's private-key-block /
+// certificate-block detection (same markers; here the body is redacted too).
+var blockRules = []rule{
+	{KindPrivateKey, regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)},
+	{KindCertificate, regexp.MustCompile(`(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----`)},
+	{KindPrivateKey, regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)},
+	{KindCertificate, regexp.MustCompile(`(?s)-----BEGIN CERTIFICATE-----.*`)},
+}
+
+// basicAuthRe matches a credentialed URL (scheme://user:password@host), at parity
+// with the ingestion scanner's basic-auth-url rule. Only the user:password segment
+// (capture group 2) is redacted; the scheme (group 1) and the @host remainder are
+// preserved so the prompt stays readable but the embedded password never reaches
+// EXT-002 (NFR-005).
+var basicAuthRe = regexp.MustCompile(`(?i)([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s:@]{3,})@`)
+
+// bareUserinfoRe matches a URL whose userinfo is a single opaque token with NO
+// colon (scheme://<token>@host) — the token-only credential form basicAuthRe (which
+// requires user:pass) misses. Only the userinfo segment (group 2) is redacted; the
+// scheme (group 1) and @host remainder are preserved. It runs AFTER basicAuthRe: a
+// user:pass userinfo is consumed there first, and because the inserted
+// [REDACTED:password] placeholder contains a colon, group 2 (anchored at `://`,
+// colon-excluded) cannot re-match it.
+var bareUserinfoRe = regexp.MustCompile(`(?i)([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+)@`)
 
 // assignmentRe matches a secret-ish key/value assignment whose value is then
 // entropy-tested. The value is capture group 2; only that group is redacted so the
@@ -92,12 +142,45 @@ func (m *Masker) Mask(text string) (string, []Finding) {
 	var findings []Finding
 	out := text
 
+	// Whole-block PEM rules run FIRST so the entire key/certificate body (every
+	// base64 line, terminated or truncated) is consumed in one match before any
+	// line/value rule sees it (NFR-005).
+	for _, r := range blockRules {
+		out = r.pattern.ReplaceAllStringFunc(out, func(string) string {
+			findings = append(findings, Finding{Kind: r.kind})
+			return redaction(r.kind)
+		})
+	}
+
 	for _, r := range rules {
 		out = r.pattern.ReplaceAllStringFunc(out, func(string) string {
 			findings = append(findings, Finding{Kind: r.kind})
 			return redaction(r.kind)
 		})
 	}
+
+	// Basic-auth URL: redact only the user:password segment, preserving the scheme
+	// and the @host remainder (parity with the ingestion basic-auth-url rule).
+	out = basicAuthRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := basicAuthRe.FindStringSubmatch(match)
+		if sub == nil {
+			return match
+		}
+		findings = append(findings, Finding{Kind: KindPassword})
+		return sub[1] + redaction(KindPassword) + "@"
+	})
+
+	// Token-only URL userinfo: redact a bare opaque credential carried in the
+	// userinfo (scheme://token@host) that basicAuthRe (user:pass only) misses,
+	// preserving the scheme and @host remainder (NFR-005, ingestion parity+).
+	out = bareUserinfoRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := bareUserinfoRe.FindStringSubmatch(match)
+		if sub == nil {
+			return match
+		}
+		findings = append(findings, Finding{Kind: KindToken})
+		return sub[1] + redaction(KindToken) + "@"
+	})
 
 	// Entropy fallback: redact only the high-entropy value of a secret-ish
 	// assignment, preserving the key and quoting so the prompt stays readable.
