@@ -72,4 +72,49 @@ Policy changes (via `ConfigureLLMDataPolicy`) must only be permitted for users w
 
 ## Worktree notes
 
-—
+### Audit: already done vs added by this card
+
+CARD-011's production behavior was **already fully implemented** by CARD-003 (storage +
+validation) and CARD-007 (enforcement). This card adds the missing **test proof** of the
+storage -> enforcement link and a small refactor to make that link testable.
+
+Already present (CARD-003 / CARD-007):
+- **Storage + validation (CARD-003)** — `internal/projectmanagement/config/policy.go`
+  (the `{allow_external_llm, deny_external_llm, mask_sensitive_data}` enum, `ParseLLMDataPolicy`),
+  `service.go ConfigureLLMDataPolicy` (AC-059 invalid -> 422 `invalid_policy_value`, AC-060
+  non-admin -> 403, `LLMDataPolicyConfigured` not emitted). Tests:
+  `TestLLMDataPolicy_RejectsInvalidPolicyValue`, `TestLLMDataPolicy_DeniesNonAdminUser`,
+  `TestLLMDataPolicy_OwnerCanConfigure` (projectmanagement/httpapi).
+- **Enforcement at the EXT-002 boundary (CARD-007)** — `internal/retrieval/generation/generator.go`:
+  deny short-circuits to `PolicyDeniedError` before any provider call; mask redacts the
+  assembled prompt via `internal/platform/secretmask`; allow sends raw. Tests:
+  `TestGenerate_DenyPolicyShortCircuits`, `TestGenerate_MaskPolicyRedactsBeforeSend`,
+  `TestGenerate_AllowPolicySendsRaw`, `TestGenerate_PolicyErrorSurfaces`.
+- **HTTP mapping** — `internal/retrieval/httpapi/handlers.go` maps `PolicyDeniedError` -> 503
+  `llm_policy_denied`. Test: `TestSubmitQuestion_PolicyDenied`.
+- **Wiring** — `app/server/server.go policyAdapter` already loaded the project's STORED policy
+  via `PgRepository.GetLLMDataPolicy` and adapted it to `generation.DataPolicy` (fail-closed to
+  deny on read error / unknown value). So the storage -> enforcement path was real, not stubbed.
+- **NFR-005 / AC-081** — `TestSecurity_NoSecretInChunksOrLLMPayloads` (ingestion/job) already
+  proves no secret reaches chunks/EXT-002/EXT-003.
+
+Added by this card:
+- `app/server/server.go` — narrowed `policyAdapter.repo` from the concrete
+  `*projectmanagement.PgRepository` to a minimal `llmPolicyReader` read port
+  (`GetLLMDataPolicy` only). `*PgRepository` still satisfies it; no behavior change. This makes
+  the storage -> enforcement link testable without a database.
+- `app/server/policy_e2e_test.go` — **end-to-end tests** driving the REAL
+  `policyAdapter` -> real `generation.Generator` chain (only DB and LLM faked):
+  `TestLLMDataPolicy_StoredPolicyDrivesEnforcement` proves each STORED enum value behaves
+  correctly (allow -> secret sent raw + 1 EXT-002 call; deny -> `PolicyDeniedError` + 0 calls
+  (AC-058); mask -> secret redacted, prompt structure preserved, 1 call);
+  `TestLLMDataPolicy_StoreErrorFailsClosed` proves a policy read error never reaches EXT-002;
+  `TestPolicyAdapter_MapsStoredEnumToGenerationPolicy` covers the enum mapping incl. fail-closed
+  default.
+
+**Conclusion:** CARD-011 was functionally satisfied by existing code; this card closes it with the
+end-to-end storage->enforcement tests plus a small testability refactor of the adapter port.
+
+Gates: `go build ./...` + `go build -tags=integration ./...` OK; `go vet ./...` clean;
+`go test ./...` (incl. `-race`) green without infra; `make archcheck` OK (only the sanctioned
+platform/observability cross-imports).

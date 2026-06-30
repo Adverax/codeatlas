@@ -260,11 +260,19 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 	)
 }
 
+// llmPolicyReader is the minimal CTX-001 read port the policy adapter needs: the
+// stored per-project LLM data policy (FR-020). *projectmanagement.PgRepository
+// satisfies it. Depending on this narrow port (rather than the concrete repository)
+// keeps the storage -> enforcement link testable without a database.
+type llmPolicyReader interface {
+	GetLLMDataPolicy(ctx context.Context, projectID string) (pmconfig.LLMDataPolicy, error)
+}
+
 // policyAdapter resolves the CTX-001 per-project LLM data policy (FR-020) into the
 // generation context's policy enum, without the generation package importing CTX-001
 // (NFR-007). A read error or an unknown value fails closed to deny.
 type policyAdapter struct {
-	repo *projectmanagement.PgRepository
+	repo llmPolicyReader
 }
 
 func (a policyAdapter) LLMDataPolicy(ctx context.Context, projectID string) (generation.DataPolicy, error) {
