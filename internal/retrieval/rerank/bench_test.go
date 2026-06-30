@@ -81,6 +81,61 @@ func TestReranking_p95LatencyWithin2s(t *testing.T) {
 	}
 }
 
+// TestReranking_OverBudgetFallsBackWithinBudget validates the NFR-004 timeout
+// cut-over: a reranker that exceeds the budget is cancelled by the hard
+// context.WithTimeout so Apply returns the raw hybrid order well within the
+// allowed wall-clock, never blocking the query (AC-035, NFR-004).
+func TestReranking_OverBudgetFallsBackWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	const budget = 100 * time.Millisecond
+	obs := &recordingObserver{}
+	// Reranker takes 5× the budget so the Stage timeout fires before it returns.
+	stage := NewStage(latencyReranker(5*budget), obs, nil, Options{Budget: budget})
+	hits := candidates(50)
+
+	start := time.Now()
+	got := stage.Apply(context.Background(), "proj-bench", "q", hits)
+	elapsed := time.Since(start)
+
+	// Apply must return within ~2× the budget — timeout fires, then falls back.
+	if elapsed > budget*2 {
+		t.Fatalf("Apply took %s; expected <= %s — Stage budget timeout did not fire (NFR-004)",
+			elapsed, budget*2)
+	}
+	// No latency observation on timeout fallback.
+	if obs.calls != 0 {
+		t.Fatalf("observer called %d times on over-budget timeout fallback; want 0", obs.calls)
+	}
+	// Raw order preserved: got must match input order exactly.
+	if !equal(ids(got), ids(hits)) {
+		t.Fatalf("over-budget fallback order = %v; want raw order %v", ids(got), ids(hits))
+	}
+}
+
+// TestReranking_JustUnderBudgetSucceeds validates that a reranker completing
+// within the NFR-004 budget returns the reranked result (observer records
+// latency, proving the reranked path was taken — not the fallback).
+func TestReranking_JustUnderBudgetSucceeds(t *testing.T) {
+	t.Parallel()
+
+	const budget = 200 * time.Millisecond
+	const latency = 50 * time.Millisecond // well under budget
+	obs := &recordingObserver{}
+	stage := NewStage(latencyReranker(latency), obs, nil, Options{Budget: budget})
+	hits := candidates(50)
+
+	got := stage.Apply(context.Background(), "proj-bench", "q", hits)
+
+	if len(got) != len(hits) {
+		t.Fatalf("under-budget success: got %d hits, want %d", len(got), len(hits))
+	}
+	// Exactly one latency observation confirms the reranked path was taken (not fallback).
+	if obs.calls != 1 {
+		t.Fatalf("observer called %d times on under-budget success; want 1 (reranked path)", obs.calls)
+	}
+}
+
 // BenchmarkReranking measures the Stage overhead over 50 candidates (profiling aid
 // for AC-036 / AC-080).
 func BenchmarkReranking(b *testing.B) {

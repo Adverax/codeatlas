@@ -109,3 +109,14 @@ candidates + `BenchmarkReranking`; config env/validation. Fake reranker provided
 **Gates:** `go build ./...` (+`-tags=integration`), `go test ./...`, `go test -race`
 (rerank), `go vet ./...`, `make archcheck` all green. NFR-007 respected (only
 intra-context `search` + observability carve-out imports).
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/retrieval/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — rerank package airtight (fallback invariant has no error path, EXT-004 index mapping correct, no chunk dropped, NFR-004 real timeout, resilience solid). 1 important: reranker never wired into server.go → feature unreachable. → fix.
+- **Review 2/3 — 9.0** — resolved, crit 0, imp 0. Endpoint-gated buildRerankerStage + query.Options.Reranker (typed-nil avoided belt-and-suspenders); permutation validation in Apply (fallback on non-permutation); near-budget timeout-cutover tests.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-034 (ElevatesHigherRelevanceChunks) + AC-035 (GracefulDegradationOnProviderFailure) green; NFR-004 budget + permutation-fallback tested.
+- **Deferred minors (follow-up):** add a service-level typed-nil test (empty RerankerConfig → s.reranker nil); reranker knobs validated when disabled (consistent w/ embedding/llm).

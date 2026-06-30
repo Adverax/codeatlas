@@ -31,6 +31,7 @@ import (
 	"github.com/adverax/codeatlas/internal/retrieval/generation"
 	retrievalhttp "github.com/adverax/codeatlas/internal/retrieval/httpapi"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
+	"github.com/adverax/codeatlas/internal/retrieval/rerank"
 	"github.com/adverax/codeatlas/internal/retrieval/search"
 )
 
@@ -208,6 +209,22 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 	assembler := assembly.New(assembly.Options{})
 	col := collector.New(logger, reg)
 
+	// CARD-009 reranker (COMP-019, EXT-004). When no endpoint is configured the
+	// reranker is left nil and retrieval returns the raw FR-011 hybrid order
+	// (ADR-0004 optional_with_fallback; AC-035). When configured, the Stage wraps
+	// the REST adapter with the NFR-004 budget, the FR-012 candidate cap, and the
+	// collector Observer so reranking_latency is emitted on success.
+	rerankStage, rerr := buildRerankerStage(cfg.Reranker, col, logger)
+	if rerr != nil {
+		return nil, rerr
+	}
+	var rerankOpt query.Reranker
+	if rerankStage != nil {
+		rerankOpt = rerankStage
+	} else {
+		logger.Warn("CODEATLAS_RERANKER_ENDPOINT unset; reranking disabled (raw hybrid order)")
+	}
+
 	// CARD-007 answer generator (COMP-021, EXT-002). When no LLM endpoint is
 	// configured the generator is left nil and the service returns only the
 	// assembled context (development without an external LLM). When configured, the
@@ -256,6 +273,8 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 			// NFR-002: bound the whole answer path (retrieve+assemble+generate) by the
 			// configured answer budget, set once at the SubmitQuestion entry.
 			AnswerBudget: cfg.LLM.AnswerBudget,
+			// CARD-009: optional reranking stage (nil when endpoint is empty).
+			Reranker: rerankOpt,
 		},
 	)
 }
@@ -266,6 +285,31 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 // keeps the storage -> enforcement link testable without a database.
 type llmPolicyReader interface {
 	GetLLMDataPolicy(ctx context.Context, projectID string) (pmconfig.LLMDataPolicy, error)
+}
+
+// buildRerankerStage constructs the CARD-009 optional reranking stage when
+// cfg.Endpoint is non-empty, mirroring the endpoint-gated LLM/embedding pattern.
+// Returns nil when reranking is disabled (empty endpoint); the caller must treat a
+// nil return as a disabled reranker and pass nil to query.Options.Reranker to keep
+// the interface nil (not a typed-nil interface which would bypass the nil check).
+func buildRerankerStage(cfg config.RerankerConfig, obs rerank.Observer, log *slog.Logger) (*rerank.Stage, error) {
+	if cfg.Endpoint == "" {
+		return nil, nil
+	}
+	rr, err := rerank.NewRESTReranker(rerank.RESTOptions{
+		Endpoint:   cfg.Endpoint,
+		APIKey:     cfg.APIKey,
+		Model:      cfg.Model,
+		Timeout:    cfg.CallTimeout,
+		MaxRetries: cfg.MaxRetries,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rerank.NewStage(rr, obs, log, rerank.Options{
+		Budget:        cfg.Budget,
+		MaxCandidates: cfg.MaxCandidates,
+	}), nil
 }
 
 // policyAdapter resolves the CTX-001 per-project LLM data policy (FR-020) into the

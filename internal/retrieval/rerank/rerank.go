@@ -181,6 +181,15 @@ func (s *Stage) Apply(ctx context.Context, projectID, question string, hits []se
 			slog.Int("got", len(reranked)))
 		return hits
 	}
+	// Defence-in-depth (INV-009): a right-sized response with duplicate or foreign
+	// chunk IDs would silently drop or inject chunks. Validate that reranked is a
+	// true permutation of candidates before trusting it.
+	if !isValidPermutation(candidates, reranked) {
+		s.log.LogAttrs(ctx, slog.LevelWarn, "reranking_invalid_permutation_fallback_to_hybrid",
+			slog.String("context", "retrieval"),
+			slog.String("project_id", projectID))
+		return hits
+	}
 
 	s.obs.Reranking(ctx, projectID, latency)
 
@@ -191,4 +200,22 @@ func (s *Stage) Apply(ctx context.Context, projectID, question string, hits []se
 	out = append(out, reranked...)
 	out = append(out, overflow...)
 	return out
+}
+
+// isValidPermutation reports whether reranked is a true permutation of candidates:
+// same multiset of ChunkIDs, no duplicates, no foreign IDs. It is used as a
+// defence-in-depth check after the reranker returns a right-sized slice, to prevent
+// a buggy or adversarial port from silently dropping or injecting chunks (INV-009).
+func isValidPermutation(candidates, reranked []search.ChunkHit) bool {
+	counts := make(map[string]int, len(candidates))
+	for _, h := range candidates {
+		counts[h.ChunkID]++
+	}
+	for _, h := range reranked {
+		if counts[h.ChunkID] <= 0 {
+			return false // foreign ID or already-seen duplicate
+		}
+		counts[h.ChunkID]--
+	}
+	return true
 }

@@ -1,0 +1,120 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "card/009-reranking (CARD-009 reranking optional-with-fallback)"
+overall_score: 7.5
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/retrieval/rerank/rerank.go
+    - internal/retrieval/rerank/rest.go
+    - internal/retrieval/rerank/rerank_test.go
+    - internal/retrieval/rerank/rest_test.go
+    - internal/retrieval/rerank/bench_test.go
+    - internal/retrieval/query/service.go
+    - internal/platform/config/config.go
+    - internal/platform/config/config_test.go
+    - app/server/server.go
+  not_reached: []
+  confidence: high
+metrics:
+  diff: { files: 9, added: 1208, removed: 1 }
+  max_fan_in: { symbol: "Stage.Apply", callers: 1 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: ["app/server/server.go", "app/server/server_test.go"]
+
+root_causes:
+  - id: RC-1
+    title: "Reranker stage never constructed/wired in app/server — feature unreachable in production"
+    finding_ids: [F-001]
+
+findings:
+  - id: F-001
+    severity: high
+    category: feature
+    type: gap
+    file: app/server/server.go
+    line: 255
+    title: "Reranker never wired into query.Service — CARD-009 cannot be enabled in production"
+    description: |
+      The config plumbing (RerankerConfig, CODEATLAS_RERANKER_* env, validation) and the
+      query.Options.Reranker seam exist, but nothing reads cfg.Reranker to build a
+      rerank.Stage / rerank.RESTReranker and pass it into query.Options. NewService is
+      called with query.Options{AnswerBudget: ...} only, so s.reranker is always nil and
+      Apply is never invoked in the real server. Setting CODEATLAS_RERANKER_ENDPOINT has
+      no effect. AC-034/AC-035/AC-036 are proven only at the package level; the shipped
+      pipeline never reranks.
+    suggestion: |
+      In server.go, when cfg.Reranker.Endpoint != "" construct
+      rerank.NewRESTReranker(...) + rerank.NewStage(reranker, col, logger, rerank.Options{
+      Budget: cfg.Reranker.Budget, MaxCandidates: cfg.Reranker.MaxCandidates}) and pass it
+      as query.Options{Reranker: stage}. Mirror the LLM block (empty endpoint -> warn +
+      disabled). Add a server_test asserting wiring on/off.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+
+  - id: F-002
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/rerank/bench_test.go
+    line: 62
+    title: "p95 latency test uses a 5ms fake — does not validate real EXT-004 budget"
+    description: |
+      TestReranking_p95LatencyWithin2s exercises only Stage overhead with a trivial
+      in-process fake (5ms), so the p95<=2s assertion can never meaningfully fail. It
+      verifies the budget plumbing adds no seconds, not the NFR-004 provider latency.
+    suggestion: |
+      Keep as a plumbing smoke test but rename to reflect that, and add a latency case
+      near the budget (e.g. fake delay ~1.9s with a tightened budget) so the hard-timeout
+      cutover and clean fallback under near-budget load is actually exercised.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/rerank/rerank.go
+    line: 173
+    title: "Stage trusts the Reranker port to return a permutation (only size is checked)"
+    description: |
+      Apply guards on len(reranked) == len(candidates) but does not verify the result is a
+      permutation. The production RESTReranker.reorder guarantees a duplicate-free complete
+      permutation, so this is safe today, but a future/buggy Reranker returning the right
+      count with a duplicate would silently drop a chunk.
+    suggestion: |
+      Optional defense-in-depth: validate uniqueness/coverage of returned ChunkIDs in
+      Apply, or document that the permutation contract is the port's responsibility.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/platform/config/config.go
+    line: 466
+    title: "reranker.budget/call_timeout/max_candidates validated even when reranker disabled"
+    description: |
+      These keys are in the always-on positive-duration / positive-int validation maps, so
+      they are enforced > 0 regardless of Endpoint being empty. Defaults are sane so normal
+      configs pass; only an explicit zero override (e.g. MAX_CANDIDATES=0) would fail
+      validation on a disabled reranker. Consistent with embedding/llm, low impact.
+    suggestion: |
+      Acceptable as-is for consistency; if desired, gate these checks on Endpoint != "".
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open

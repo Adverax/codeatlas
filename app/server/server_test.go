@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adverax/codeatlas/internal/observability/metrics"
+	"github.com/adverax/codeatlas/internal/platform/config"
 )
 
 // quietLogger discards all log output so test output stays clean.
@@ -121,6 +123,39 @@ func TestRecoverMiddleware_PanicLabelsByRouteTemplate(t *testing.T) {
 	}
 	if strings.Contains(out, "/items/42") {
 		t.Errorf("raw path /items/42 leaked into panic metric label:\n%s", out)
+	}
+}
+
+// TestBuildRerankerStage_WithEndpoint asserts that a non-empty CODEATLAS_RERANKER_ENDPOINT
+// produces a non-nil *rerank.Stage so the query service receives a live reranker.
+func TestBuildRerankerStage_WithEndpoint(t *testing.T) {
+	cfg := config.RerankerConfig{
+		Endpoint:      "http://localhost:9999/rerank",
+		Model:         "rerank-test",
+		Budget:        2 * time.Second,
+		CallTimeout:   2 * time.Second,
+		MaxRetries:    1,
+		MaxCandidates: 50,
+	}
+	stage, err := buildRerankerStage(cfg, nil, nil)
+	if err != nil {
+		t.Fatalf("buildRerankerStage: unexpected error: %v", err)
+	}
+	if stage == nil {
+		t.Fatal("buildRerankerStage: expected non-nil *Stage when endpoint is configured")
+	}
+}
+
+// TestBuildRerankerStage_WithoutEndpoint asserts that an empty endpoint returns nil so the
+// query service uses the raw hybrid order (no typed-nil interface pitfall).
+func TestBuildRerankerStage_WithoutEndpoint(t *testing.T) {
+	cfg := config.RerankerConfig{} // endpoint is empty
+	stage, err := buildRerankerStage(cfg, nil, nil)
+	if err != nil {
+		t.Fatalf("buildRerankerStage: unexpected error: %v", err)
+	}
+	if stage != nil {
+		t.Fatalf("buildRerankerStage: expected nil when endpoint is empty, got non-nil stage")
 	}
 }
 

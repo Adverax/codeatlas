@@ -287,6 +287,29 @@ func TestReranking_RecordsLatencyOnSuccess(t *testing.T) {
 	}
 }
 
+// TestReranking_DuplicatePermutationFallsBack asserts that a right-sized but
+// duplicated result (same chunk IDs repeated, missing others) is rejected in favour
+// of the raw order — no chunk is dropped or duplicated even if a future buggy port
+// returns such a response (defence-in-depth, INV-009).
+func TestReranking_DuplicatePermutationFallsBack(t *testing.T) {
+	t.Parallel()
+
+	hits := []search.ChunkHit{{ChunkID: "a"}, {ChunkID: "b"}, {ChunkID: "c"}}
+	// Right size but "a" appears three times; "b" and "c" are absent.
+	rr := rerankerFunc(func(_ context.Context, req Request) ([]search.ChunkHit, error) {
+		return []search.ChunkHit{{ChunkID: "a"}, {ChunkID: "a"}, {ChunkID: "a"}}, nil
+	})
+	obs := &recordingObserver{}
+	stage := NewStage(rr, obs, nil, Options{})
+	got := stage.Apply(context.Background(), "proj-1", "q", hits)
+	if !equal(ids(got), ids(hits)) {
+		t.Fatalf("duplicate-permutation fallback = %v, want raw order %v", ids(got), ids(hits))
+	}
+	if obs.calls != 0 {
+		t.Fatalf("latency observed %d times on invalid permutation; want 0 (fallback path)", obs.calls)
+	}
+}
+
 // rerankerFunc adapts a function to the Reranker port.
 type rerankerFunc func(ctx context.Context, req Request) ([]search.ChunkHit, error)
 
