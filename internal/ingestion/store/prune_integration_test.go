@@ -54,6 +54,18 @@ VALUES ($1, $2, $3, $4, $5)`, snapID, projectID, jobID, commit, createdAt); err 
 	}
 }
 
+// seedIndexedOutcome inserts an 'indexed' ingestion_file_outcomes row so a job
+// presents a non-empty per-file baseline (PreviousSnapshot's EXISTS guard requires
+// it; PriorFileHashes reads file_path → content_hash from it).
+func seedIndexedOutcome(t *testing.T, pool *pgxpool.Pool, ctx context.Context, jobID, filePath, contentHash string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+INSERT INTO ingestion_file_outcomes (job_id, file_path, outcome, language, chunk_count, content_hash)
+VALUES ($1, $2, 'indexed', 'text', 1, $3)`, jobID, filePath, contentHash); err != nil {
+		t.Fatalf("seed file outcome: %v", err)
+	}
+}
+
 func snapshotStatus(t *testing.T, pool *pgxpool.Pool, ctx context.Context, snapID string) string {
 	t.Helper()
 	var status string
@@ -208,6 +220,9 @@ func TestIntegration_PreviousSnapshotAndCarryForwardAll(t *testing.T) {
 	if _, _, err := s.SaveChunks(ctx, jobA, chunks); err != nil {
 		t.Fatalf("seed chunks: %v", err)
 	}
+	// jobA recorded per-file outcomes (a real index), so it is a valid baseline.
+	seedIndexedOutcome(t, pool, ctx, jobA, "a.go", "hash-a")
+	seedIndexedOutcome(t, pool, ctx, jobA, "b.go", "hash-b")
 
 	newJob := uuid.NewString()
 	prev, found, err := s.PreviousSnapshot(ctx, projectID, newJob)
@@ -228,5 +243,120 @@ func TestIntegration_PreviousSnapshotAndCarryForwardAll(t *testing.T) {
 	}
 	if n, _ := s.CountChunksByProject(ctx, projectID); n != 2 {
 		t.Errorf("project chunk count = %d, want 2 (zero new rows, NFR-006)", n)
+	}
+}
+
+// TestIntegration_PreviousSnapshot_SkipsOutcomelessFastPath covers the incremental
+// baseline regression (F-003): a same-commit FAST-PATH job creates an active
+// snapshot but writes NO file_outcomes. PreviousSnapshot must skip it and return the
+// most recent job that DOES have a per-file baseline, so a subsequent new-commit
+// reindex still does a correct per-file delta instead of re-chunking every file.
+func TestIntegration_PreviousSnapshot_SkipsOutcomelessFastPath(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+
+	projectID := uuid.NewString()
+	base := time.Now().UTC().Add(-time.Hour)
+
+	// jobReal: a real index at commit X with per-file outcomes (the true baseline).
+	jobReal, snapReal := uuid.NewString(), uuid.NewString()
+	seedSnapshot(t, pool, ctx, projectID, jobReal, snapReal, "commitX", base)
+	chunks := []chunk.Chunk{
+		embeddedChunkAt(t, projectID, "a.go", "alpha"),
+		embeddedChunkAt(t, projectID, "b.go", "beta"),
+	}
+	if _, _, err := s.SaveChunks(ctx, jobReal, chunks); err != nil {
+		t.Fatalf("seed real chunks: %v", err)
+	}
+	seedIndexedOutcome(t, pool, ctx, jobReal, "a.go", "hash-a")
+	seedIndexedOutcome(t, pool, ctx, jobReal, "b.go", "hash-b")
+
+	// jobFast: a same-commit fast-path reindex. NEWER snapshot, all chunks carried
+	// forward, but NO file_outcomes rows — the outcome-less job the guard must skip.
+	jobFast, snapFast := uuid.NewString(), uuid.NewString()
+	seedSnapshot(t, pool, ctx, projectID, jobFast, snapFast, "commitX", base.Add(time.Minute))
+	if n, err := s.CarryForwardAll(ctx, jobFast, jobReal); err != nil || n != 2 {
+		t.Fatalf("CarryForwardAll jobFast: n=%d err=%v, want 2/nil", n, err)
+	}
+
+	// A subsequent new-commit reindex resolves its baseline: it must be jobReal, not
+	// the more recent but outcome-less jobFast.
+	newJob := uuid.NewString()
+	prev, found, err := s.PreviousSnapshot(ctx, projectID, newJob)
+	if err != nil || !found {
+		t.Fatalf("PreviousSnapshot: found=%v err=%v, want true/nil", found, err)
+	}
+	if prev.JobID != jobReal {
+		t.Fatalf("baseline job = %s, want jobReal %s (must skip outcome-less fast-path job %s)",
+			prev.JobID, jobReal, jobFast)
+	}
+
+	// The baseline is populated, so unchanged files are carried forward — not re-chunked.
+	hashes, err := s.PriorFileHashes(ctx, prev.JobID)
+	if err != nil {
+		t.Fatalf("PriorFileHashes: %v", err)
+	}
+	if len(hashes) != 2 || hashes["a.go"] != "hash-a" || hashes["b.go"] != "hash-b" {
+		t.Errorf("PriorFileHashes = %v, want {a.go:hash-a, b.go:hash-b} (incrementality preserved)", hashes)
+	}
+}
+
+// TestIntegration_PruneStaleChunks_CrossProjectIsolation covers F-004: PruneStaleChunks
+// for project A must NEVER delete project B's chunks or touch its snapshots — the
+// prune is strictly membership-scoped to the target project.
+func TestIntegration_PruneStaleChunks_CrossProjectIsolation(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+
+	base := time.Now().UTC().Add(-time.Hour)
+
+	// Project A: two snapshots so a Keep=1 prune removes the older one's chunks.
+	projectA := uuid.NewString()
+	jobA1, snapA1 := uuid.NewString(), uuid.NewString()
+	jobA2, snapA2 := uuid.NewString(), uuid.NewString()
+	seedSnapshot(t, pool, ctx, projectA, jobA1, snapA1, "a1", base)
+	if _, _, err := s.SaveChunks(ctx, jobA1, []chunk.Chunk{embeddedChunkAt(t, projectA, "old.go", "A-old")}); err != nil {
+		t.Fatalf("seed A1 chunks: %v", err)
+	}
+	seedSnapshot(t, pool, ctx, projectA, jobA2, snapA2, "a2", base.Add(time.Minute))
+	if _, _, err := s.SaveChunks(ctx, jobA2, []chunk.Chunk{embeddedChunkAt(t, projectA, "new.go", "A-new")}); err != nil {
+		t.Fatalf("seed A2 chunks: %v", err)
+	}
+
+	// Project B: its own snapshot + chunks, completely independent of A.
+	projectB := uuid.NewString()
+	jobB, snapB := uuid.NewString(), uuid.NewString()
+	seedSnapshot(t, pool, ctx, projectB, jobB, snapB, "b1", base.Add(time.Minute))
+	bChunk := embeddedChunkAt(t, projectB, "b.go", "B-body")
+	if _, _, err := s.SaveChunks(ctx, jobB, []chunk.Chunk{bChunk}); err != nil {
+		t.Fatalf("seed B chunks: %v", err)
+	}
+
+	beforeB, _ := s.CountChunksByProject(ctx, projectB)
+	if beforeB != 1 {
+		t.Fatalf("project B chunk count before prune = %d, want 1", beforeB)
+	}
+
+	// Prune project A down to its active snapshot only.
+	stats, err := s.PruneStaleChunks(ctx, job.PruneParams{
+		ProjectID: projectA, JobID: jobA2, NewSnapshotID: snapA2,
+		TriggerEventID: uuid.NewString(), Keep: 1,
+	})
+	if err != nil {
+		t.Fatalf("PruneStaleChunks(A): %v", err)
+	}
+	if stats.PrunedSnapshots != 1 || stats.PrunedChunks != 1 {
+		t.Fatalf("prune A stats = %+v, want 1 snapshot / 1 chunk (A's old.go only)", stats)
+	}
+
+	// Project B is untouched: same chunk count, chunk still present, snapshot active.
+	if afterB, _ := s.CountChunksByProject(ctx, projectB); afterB != beforeB {
+		t.Errorf("project B chunk count after prune A = %d, want %d (B must be isolated)", afterB, beforeB)
+	}
+	if _, found, _ := s.FindEmbedding(ctx, projectB, bChunk.ContentHash()); !found {
+		t.Error("project B chunk was deleted by a prune of project A")
+	}
+	if got := snapshotStatus(t, pool, ctx, snapB); got != "active" {
+		t.Errorf("project B snapshot status = %q, want active (untouched by A's prune)", got)
 	}
 }

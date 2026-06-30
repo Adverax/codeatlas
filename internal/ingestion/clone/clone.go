@@ -41,6 +41,14 @@ type Spec struct {
 	// credential seam). It is injected into the clone URL and never logged. "" is
 	// permitted for a public repository.
 	Token string
+	// CommitHash is the TARGET commit the job wants indexed, when known ahead of
+	// the clone (the trigger carried it). It is used ONLY to make the optional
+	// EXT-005 clone cache commit-exact: a cached checkout is served only when its
+	// recorded commit matches this value, so a stale (branch-advanced) checkout is
+	// never reused (FR-014 freshness). "" means the target commit is unknown, in
+	// which case the cache conservatively skips the lookup and clones live. It is
+	// NOT a secret and is never part of any credential.
+	CommitHash string
 }
 
 // Workspace is a cloned checkout on local disk. The caller must Cleanup it.

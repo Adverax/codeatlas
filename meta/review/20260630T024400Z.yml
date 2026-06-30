@@ -1,0 +1,137 @@
+version: 1
+generated_at: "2026-06-30T02:44:00Z"
+target: "card/010-incremental-reindex (CARD-010 cycle 2)"
+overall_score: 8.0
+risk_level: low
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/ingestion/clone/cache.go"
+    - "internal/ingestion/clone/clone.go"
+    - "internal/ingestion/job/orchestrator.go"
+    - "internal/ingestion/job/ports.go"
+    - "internal/ingestion/store/store.go"
+    - "internal/ingestion/index/index.go"
+    - "internal/ingestion/events/events.go"
+    - "internal/observability/collector/collector.go"
+    - "internal/platform/config/config.go"
+    - "internal/platform/migrate/migrations/0006_snapshot_retention.up.sql"
+    - "app/worker/worker.go"
+    - "tests: cache_test, hash_equiv_test, reindex_test, prune_integration_test"
+  not_reached:
+    - "internal/ingestion/embed (per-chunk reuse, CARD-005 — assumed unchanged)"
+    - "live pgvector run (integration tests read statically only)"
+  confidence: high
+
+metrics:
+  diff: { files: 17, added: 1466, removed: 40 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/job/orchestrator.go", "internal/ingestion/store/store.go"]
+  cochange_missing: []
+
+root_causes:
+  - id: RC-1
+    title: "Carried-forward files do not propagate a file_outcomes baseline row"
+    finding_ids: [F-001]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: feature
+    type: gap
+    file: internal/ingestion/job/orchestrator.go
+    line: 301
+    title: "Per-file carry-forward writes no file_outcomes → next reindex loses incrementality"
+    description: |
+      processFile's unchanged branch carries a file forward (CarryForwardFile links
+      its chunks) but does NOT write an ingestion_file_outcomes row. PriorFileHashes
+      (store.go:253) derives the next reindex baseline ONLY from file_outcomes of the
+      previous job. So on a second consecutive incremental reindex, every file that was
+      carried forward (not re-indexed) in the prior reindex is absent from the baseline
+      hash map and is treated as changed: it is re-read, re-parsed, re-chunked and
+      emits FileIndexed (violating AC-039 across hops) even though it never changed.
+      Correctness is preserved (content-hash dedup yields zero duplicate chunks and
+      embeddings are reused, so EXT-003 is still called 0 times — NFR-006 holds), but
+      the FR-014 "carry unchanged files forward without re-processing" optimization is
+      defeated after one hop and FileIndexed events are wrongly emitted.
+    suggestion: |
+      On carry-forward, also persist a file_outcomes row for the new job (copy the
+      prior content_hash + chunk_count + outcome='indexed'), OR derive PriorFileHashes
+      from the full snapshot chunk-membership rather than only file_outcomes, so the
+      baseline stays complete across consecutive incremental reindexes. Add a
+      two-hop integration test (reindex A→B carrying a file, then B→C asserting the
+      carried file is NOT re-indexed).
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/clone/cache.go
+    line: 164
+    title: "FSArchiveCache.Save is not concurrency-safe despite the interface contract"
+    description: |
+      ArchiveCache documents "Implementations must be safe for concurrent use", but
+      FSArchiveCache.Save does RemoveAll(branchDir) then a non-atomic file-by-file
+      copyTree with the commit marker written last and no lock/temp-rename. Two workers
+      cloning the same repo@branch concurrently (two jobs for one project) can race:
+      one Save's RemoveAll can run while another Save/Restore walks the same tree,
+      yielding a transient copy error. Marker-last + marker-check means a stale or
+      partial checkout is never SERVED (a half-written entry misses), so it degrades to
+      a live clone — correctness holds, but the contract is not actually met.
+    suggestion: |
+      Save into a temp dir under root and os.Rename into place atomically; guard
+      eviction with a per-branch lock (or drop the "concurrent-safe" claim and note
+      the reference impl is best-effort single-writer).
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/store/store.go
+    line: 228
+    title: "Repeated same-commit fast-path reindexes can age out the last baseline snapshot"
+    description: |
+      Each same-commit fast-path reindex creates an active snapshot with NO outcomes and
+      runs retention prune. After more than Keep consecutive fast-path reindexes, the
+      last outcome-bearing (real) snapshot is pushed out of the active window and pruned
+      (its shared chunks survive). PreviousSnapshot then returns found=false and the next
+      new-commit reindex does a full index. Correctness preserved (dedup), only
+      incrementality is lost in this pathological case.
+    suggestion: |
+      Consider not creating a fresh snapshot for a pure same-commit no-op, or excluding
+      outcome-less fast-path snapshots from the retention count, so a real baseline is
+      retained as long as a within-window snapshot still references its outcomes.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+
+  - id: F-004
+    severity: info
+    category: tech-debt
+    type: question
+    file: internal/ingestion/index/index.go
+    line: 133
+    title: "fileHash doc comment says 'informational' but now drives FR-014 detection"
+    description: |
+      index.fileHash's comment calls the file-level hash "informational; chunk reuse is
+      driven by per-chunk hashes", but it is now the value PriorFileHashes reads and the
+      orchestrator compares to detect an unchanged file. The equivalence test pins the
+      two implementations, but the comment is misleading.
+    suggestion: "Update the comment to note it is the FR-014 unchanged-file delta key."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open

@@ -178,6 +178,13 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		if _, lerr := o.reindex.CarryForwardAll(ctx, j.ID(), baseline.prevJobID); lerr != nil {
 			return fmt.Errorf("orchestrator: carry-forward all: %w", lerr)
 		}
+		// Copy the prior job's indexed file-outcome rows to this job (NO events) so the
+		// fast-path snapshot keeps a COMPLETE per-file baseline (FR-014). Without it the
+		// snapshot is outcome-less: PreviousSnapshot's EXISTS-outcomes guard would skip
+		// it and retention could age out the last real baseline (ADR-0018).
+		if _, lerr := o.reindex.CopyFileOutcomes(ctx, j.ID(), baseline.prevJobID); lerr != nil {
+			return fmt.Errorf("orchestrator: copy file outcomes: %w", lerr)
+		}
 		return o.complete(ctx, j, builder)
 	}
 
@@ -251,6 +258,10 @@ func (o *Orchestrator) cloneWorkspace(ctx context.Context, j *IngestionJob) (clo
 		RepositoryURL: conn.RepositoryURL,
 		Branch:        conn.Branch,
 		Token:         token,
+		// CommitHash is the trigger's target commit when known: it makes the optional
+		// clone cache commit-exact so a reindex never reuses a stale checkout (FR-014).
+		// "" (unknown) safely disables the cache lookup for this clone.
+		CommitHash: j.CommitHash(),
 	})
 	if err != nil {
 		return clone.Workspace{}, conn, fmt.Errorf("clone: %w", err)
@@ -294,11 +305,19 @@ func (o *Orchestrator) processFile(ctx context.Context, mu *sync.Mutex, j *Inges
 	// (NFR-006: zero EXT-003 calls, zero new chunk rows) and emit NO FileIndexed —
 	// only genuinely (re)processed files are reported (AC-039). Deleted files are
 	// never carried forward, so they drop out of the new snapshot (AC-041).
-	if baseline.unchanged(c.Path, fileContentHash(content)) {
+	hash := FileContentHash(content)
+	if baseline.unchanged(c.Path, hash) {
 		if o.reindex != nil {
-			if _, lerr := o.reindex.CarryForwardFile(ctx, j.ID(), baseline.prevJobID, c.Path); lerr != nil {
+			carried, lerr := o.reindex.CarryForwardFile(ctx, j.ID(), baseline.prevJobID, c.Path)
+			if lerr != nil {
 				return fmt.Errorf("orchestrator: carry-forward %q: %w", c.Path, lerr)
 			}
+			// Persist a carried-forward outcome row (outcome=indexed, prior hash, carried
+			// chunk count) with NO FileIndexed event (AC-039: only genuinely changed/added
+			// files emit FileIndexed). This keeps the new job's per-file baseline COMPLETE
+			// so the NEXT incremental reindex still recognises this file as unchanged
+			// (FR-014); without it a second consecutive reindex would re-read/re-chunk it.
+			return o.locked(mu, func() error { return o.recordCarried(ctx, j, c, hash, carried) })
 		}
 		return nil
 	}
@@ -335,6 +354,7 @@ func (o *Orchestrator) locked(mu *sync.Mutex, fn func() error) error {
 func (o *Orchestrator) recordIndexed(ctx context.Context, j *IngestionJob, b *ingevents.Builder, c detect.Candidate, r IndexResult) error {
 	outcome := FileOutcome{
 		Path:        c.Path,
+		Outcome:     OutcomeIndexed,
 		Language:    c.Language,
 		ChunkCount:  r.ChunkCount,
 		ContentHash: r.ContentHash,
@@ -365,8 +385,27 @@ func (o *Orchestrator) recordIndexed(ctx context.Context, j *IngestionJob, b *in
 	return nil
 }
 
+// recordCarried persists the per-file outcome row for an UNCHANGED file carried
+// forward by an incremental reindex (FR-014): outcome=indexed with the prior content
+// hash and the carried chunk count, and NO events. The file's existing chunks were
+// already linked to the new job by CarryForwardFile; this writes only the baseline row
+// the NEXT reindex needs to recognise the file as unchanged. It deliberately emits NO
+// FileIndexed event (AC-039) and does NOT increment files_indexed — the file was not
+// (re)processed, only relinked.
+func (o *Orchestrator) recordCarried(ctx context.Context, j *IngestionJob, c detect.Candidate, contentHash string, chunkCount int) error {
+	outcome := FileOutcome{
+		Path:        c.Path,
+		Outcome:     OutcomeIndexed,
+		Language:    c.Language,
+		ChunkCount:  chunkCount,
+		ContentHash: contentHash,
+		RecordedAt:  o.now(),
+	}
+	return o.store.SaveOutcome(ctx, j.ID(), outcome, nil)
+}
+
 func (o *Orchestrator) recordSkip(ctx context.Context, j *IngestionJob, b *ingevents.Builder, path, reason string) error {
-	outcome := FileOutcome{Path: path, SkipReason: reason, RecordedAt: o.now()}
+	outcome := FileOutcome{Path: path, Outcome: OutcomeSkipped, SkipReason: reason, RecordedAt: o.now()}
 	if err := j.RecordSkipped(outcome); err != nil {
 		return err
 	}
@@ -393,6 +432,7 @@ func (o *Orchestrator) recordSecret(ctx context.Context, j *IngestionJob, b *ing
 	now := o.now()
 	outcome := FileOutcome{
 		Path:       path,
+		Outcome:    OutcomeSkipped,
 		SkipReason: "secret_detected",
 		SecretType: string(f.Type),
 		RecordedAt: now,
@@ -429,6 +469,7 @@ func (o *Orchestrator) recordFailure(ctx context.Context, j *IngestionJob, b *in
 	now := o.now()
 	outcome := FileOutcome{
 		Path:         path,
+		Outcome:      OutcomeFailed,
 		Parser:       parser,
 		ErrorMessage: msg,
 		RecordedAt:   now,
@@ -594,10 +635,14 @@ func (b reindexBaseline) unchanged(path, hash string) bool {
 	return ok && h == hash
 }
 
-// fileContentHash is the file-level content hash used for the incremental delta. It
-// MUST match the hash recorded on the per-file outcome row by the indexer
-// (SHA-256 of the raw file bytes) so an unchanged file is detected reliably.
-func fileContentHash(content []byte) string {
+// FileContentHash is the file-level content hash used for the incremental delta. It
+// MUST stay byte-for-byte identical to internal/ingestion/index.fileHash — the hash
+// recorded on the per-file outcome row by the indexer (SHA-256 of the raw file
+// bytes) — or an unchanged file would not be detected and every file would re-chunk.
+// That coupling is pinned by the equivalence test in the index package
+// (TestFileHash_MatchesOrchestrator). It is exported solely so that test can compare
+// the two implementations across the package boundary.
+func FileContentHash(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
 }

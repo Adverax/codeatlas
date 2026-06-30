@@ -19,12 +19,21 @@ import (
 type memStore struct {
 	mu          sync.Mutex
 	jobs        map[string]*job.IngestionJob
-	triggers    map[string]string // triggerEventID -> jobID
-	startedJobs map[string]bool   // jobID -> job_started already emitted
+	triggers    map[string]string             // triggerEventID -> jobID
+	startedJobs map[string]bool               // jobID -> job_started already emitted
 	events      []platformevents.Event
-	outcomes    []job.FileOutcome
+	outcomes    []job.FileOutcome             // flat log (all jobs)
+	outByJob    map[string][]job.FileOutcome  // jobID -> outcome rows (per-file baseline)
 	snapshots   []string
+	snapMeta    []memSnapshot // ordered snapshot lineage (jobID + commit)
 	exclusions  []string
+}
+
+// memSnapshot records the lineage a derived reindex baseline reads (jobID + commit).
+type memSnapshot struct {
+	id     string
+	jobID  string
+	commit string
 }
 
 func newMemStore() *memStore {
@@ -32,6 +41,7 @@ func newMemStore() *memStore {
 		jobs:        map[string]*job.IngestionJob{},
 		triggers:    map[string]string{},
 		startedJobs: map[string]bool{},
+		outByJob:    map[string][]job.FileOutcome{},
 	}
 }
 
@@ -70,10 +80,11 @@ func (m *memStore) StartJob(_ context.Context, j *job.IngestionJob, started plat
 	return true, nil
 }
 
-func (m *memStore) SaveOutcome(_ context.Context, _ string, o job.FileOutcome, evts []platformevents.Event) error {
+func (m *memStore) SaveOutcome(_ context.Context, jobID string, o job.FileOutcome, evts []platformevents.Event) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.outcomes = append(m.outcomes, o)
+	m.outByJob[jobID] = append(m.outByJob[jobID], o)
 	m.events = append(m.events, evts...)
 	return nil
 }
@@ -92,12 +103,73 @@ func (m *memStore) FailJob(_ context.Context, _ *job.IngestionJob, failed platfo
 	return nil
 }
 
-func (m *memStore) CreateSnapshot(_ context.Context, projectID, jobID, _ string) (string, error) {
+func (m *memStore) CreateSnapshot(_ context.Context, projectID, jobID, commitHash string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := fmt.Sprintf("snap-%s-%d", projectID, len(m.snapshots)+1)
 	m.snapshots = append(m.snapshots, id)
+	m.snapMeta = append(m.snapMeta, memSnapshot{id: id, jobID: jobID, commit: commitHash})
 	return id, nil
+}
+
+// indexedOutcomes returns the indexed (carried or freshly indexed) per-file outcome
+// rows a job recorded — the per-file baseline a later reindex derives from.
+func (m *memStore) indexedOutcomes(jobID string) []job.FileOutcome {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []job.FileOutcome
+	for _, o := range m.outByJob[jobID] {
+		if o.Outcome == job.OutcomeIndexed {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// latestBaselineSnapshot mirrors the real PreviousSnapshot EXISTS-outcomes guard: the
+// most recent snapshot (excluding excludeJobID) whose job actually recorded indexed
+// per-file outcomes. found=false means no usable prior baseline (first index).
+func (m *memStore) latestBaselineSnapshot(excludeJobID string) (memSnapshot, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.snapMeta) - 1; i >= 0; i-- {
+		s := m.snapMeta[i]
+		if s.jobID == excludeJobID {
+			continue
+		}
+		hasOutcome := false
+		for _, o := range m.outByJob[s.jobID] {
+			if o.Outcome == job.OutcomeIndexed {
+				hasOutcome = true
+				break
+			}
+		}
+		if hasOutcome {
+			return s, true
+		}
+	}
+	return memSnapshot{}, false
+}
+
+// copyOutcomes copies prevJobID's indexed outcome rows to newJobID (dedup by path),
+// mirroring the real store's CopyFileOutcomes. Returns the rows copied.
+func (m *memStore) copyOutcomes(newJobID, prevJobID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[string]bool{}
+	for _, o := range m.outByJob[newJobID] {
+		seen[o.Path] = true
+	}
+	copied := 0
+	for _, o := range m.outByJob[prevJobID] {
+		if o.Outcome != job.OutcomeIndexed || seen[o.Path] {
+			continue
+		}
+		m.outByJob[newJobID] = append(m.outByJob[newJobID], o)
+		seen[o.Path] = true
+		copied++
+	}
+	return copied
 }
 
 func (m *memStore) Resolve(_ context.Context, projectID string) (job.Connection, error) {

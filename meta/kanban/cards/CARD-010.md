@@ -139,3 +139,15 @@ verified green against a real pgvector/pg16 DB.
 
 **Gate**: `go build ./...` (+ `-tags=integration`), `go test ./...`, `go vet ./...`
 (+ integration), `make archcheck` (NFR-007) all pass. gofmt clean.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/ingestion/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — DEEP lane. Prune safety PASS (atomic, cross-project-safe, idempotent, retained chunks spared). 2 important: CLONE_CACHE_DIR env not bound; clone cache keyed by (repo,branch) → stale-commit hazard. → fix.
+- **Review 2/3 — 8.0** — cycle-1 resolved (commit-keyed cache, baseline EXISTS-outcomes, cross-project prune test, hash coupling). 1 important: per-file carry-forward wrote no file_outcomes → two-hop incrementality + wrong FileIndexed events. → fix.
+- **Review 3/3 — 9.0** — resolved, crit 0, imp 0. Carry-forward persists outcome rows (no FileIndexed); fast-path CopyFileOutcomes; ROOT-CAUSE Outcome='' on persisted literals fixed (matches DB CHECK enum); atomic temp+rename cache Save.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-039/040/041/042/082/089 + reuse named tests green.
+- **Deferred minors (follow-up):** evictOtherCommits can race-delete a peer's newer cache entry (benign); GitCloner ignores spec.CommitHash on a cache MISS (clones branch HEAD) — only matters if the EXT-005 cache is enabled; pre-existing collector double-count of files_indexed/skipped/failed (CARD-004/005) — fix in a metrics cleanup card.

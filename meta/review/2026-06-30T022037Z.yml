@@ -1,0 +1,131 @@
+version: 1
+generated_at: "2026-06-30T02:20:37Z"
+target: "CARD-010 / card/010-incremental-reindex"
+overall_score: 7.5
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/ingestion/store/store.go
+    - internal/ingestion/job/orchestrator.go
+    - internal/ingestion/job/ports.go
+    - internal/ingestion/events/events.go
+    - internal/ingestion/clone/cache.go
+    - internal/observability/collector/collector.go
+    - internal/platform/config/config.go
+    - internal/platform/migrate/migrations/0006_snapshot_retention.up.sql
+    - internal/platform/migrate/migrations/0006_snapshot_retention.down.sql
+    - app/worker/worker.go
+    - internal/ingestion/job/reindex_test.go
+    - internal/ingestion/store/prune_integration_test.go
+    - internal/projectmanagement/httpapi/handlers_test.go
+    - internal/ingestion/index/index.go (out-of-scope, for coupling check)
+  not_reached:
+    - internal/ingestion/embed (per-chunk reuse, CARD-005)
+  confidence: high
+metrics:
+  diff: { files: 16, added: 1466, removed: 40 }
+  tests_cover_change: true
+  hotspots: ["internal/ingestion/job/orchestrator.go", "internal/ingestion/store/store.go"]
+
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: internal/platform/config/config.go
+    line: 230
+    title: "CODEATLAS_CLONE_CACHE_DIR env var is documented but never bound"
+    description: |
+      config.CloneCacheDir is read by worker.go (line 202) and its doc-comment plus
+      the card claim it is set via CODEATLAS_CLONE_CACHE_DIR, but applyEnv never reads
+      that env var. The clone cache can therefore only be enabled via the YAML file,
+      not the environment as advertised. Intent vs reality drift.
+    suggestion: |
+      Add setString(&cfg.CloneCacheDir, getenv("CODEATLAS_CLONE_CACHE_DIR")) to applyEnv.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-002
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/clone/cache.go
+    line: 34
+    title: "Clone cache keyed by (repo, branch) only — can serve a stale commit"
+    description: |
+      ArchiveKey holds only RepositoryURL+Branch (its own comment references a
+      CommitHash field that does not exist). On a cache hit CachingCloner.Clone
+      returns the cached checkout and its old CommitHash without consulting the
+      branch HEAD, so a reindex triggered by a new push could index the stale
+      commit — and even take the same-commit fast path against stale content,
+      breaking FR-014 freshness. Mitigated: EXT-005 is off by default and this is
+      a reference impl, but a correctness hazard if enabled.
+    suggestion: |
+      Key the cache by resolved commit (fetch HEAD then restore only on commit match),
+      or drop the misleading CommitHash comment and document the staleness contract.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/orchestrator.go
+    line: 177
+    title: "Same-commit fast path writes no file_outcomes — next delta re-chunks all files"
+    description: |
+      The fast path calls CarryForwardAll + complete without SaveOutcome, so the new
+      job has no ingestion_file_outcomes rows. If a later new-commit reindex picks it
+      as the baseline, PriorFileHashes returns empty and every file is treated as
+      changed. No data loss or duplicate chunks (chunk-level reuse + UNIQUE constraint
+      still prevent re-embedding), only lost incrementality.
+    suggestion: |
+      Carry the prior job's file_outcomes forward on the fast path, or fall back to the
+      most recent job that has outcomes when building the delta baseline.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/store/prune_integration_test.go
+    line: 70
+    title: "No test asserts cross-project prune isolation"
+    description: |
+      The prune DELETE is membership-scoped (safe), but no test seeds a second project
+      and asserts its chunks survive a prune of project A.
+    suggestion: |
+      Add a two-project prune test asserting project B chunk count is unchanged.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/job/orchestrator.go
+    line: 600
+    title: "fileContentHash duplicated between orchestrator and index.fileHash"
+    description: |
+      The delta correctness depends on orchestrator.fileContentHash == index.fileHash
+      (both SHA-256 of raw bytes). They currently match but are independent copies with
+      no shared constant/test pinning them together.
+    suggestion: |
+      Extract a shared file-hash helper, or add a test asserting the two agree.
+    confidence: high
+    source: static
+    root_cause: null
+    status: fixed
+    fixed_in: null

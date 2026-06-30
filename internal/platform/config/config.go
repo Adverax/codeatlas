@@ -244,6 +244,8 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 
 	setString(&cfg.ProjectsEncryptionKey, getenv("CODEATLAS_PROJECTS_ENCRYPTION_KEY"))
 
+	setString(&cfg.CloneCacheDir, getenv("CODEATLAS_CLONE_CACHE_DIR"))
+
 	setString(&cfg.Embedding.Endpoint, getenv("CODEATLAS_EMBEDDING_ENDPOINT"))
 	setString(&cfg.Embedding.APIKey, getenv("CODEATLAS_EMBEDDING_API_KEY"))
 	setString(&cfg.Embedding.Model, getenv("CODEATLAS_EMBEDDING_MODEL"))

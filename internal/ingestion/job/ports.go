@@ -128,6 +128,14 @@ type ReindexStore interface {
 	// same-commit fast path (AC-040/AC-082): the new snapshot mirrors the prior one
 	// with zero new chunks and zero embedding calls.
 	CarryForwardAll(ctx context.Context, newJobID, prevJobID string) (int, error)
+	// CopyFileOutcomes copies the previous job's INDEXED file-outcome rows to newJobID
+	// (outcome=indexed, with the prior content_hash and chunk_count) WITHOUT emitting
+	// any FileIndexed event. The same-commit fast path uses it so a carried-forward
+	// snapshot still owns a COMPLETE per-file delta baseline for the NEXT reindex
+	// (FR-014); otherwise a second consecutive reindex would find every file missing
+	// from the baseline and needlessly re-chunk it. Idempotent (ON CONFLICT DO
+	// NOTHING). Returns the number of outcome rows copied.
+	CopyFileOutcomes(ctx context.Context, newJobID, prevJobID string) (int, error)
 	// PruneStaleChunks enforces bounded N-snapshot retention: it marks snapshots
 	// older than the window pruned and deletes the chunks they orphan (no longer
 	// referenced by any retained snapshot), emitting StaleChunkPruned per pruned

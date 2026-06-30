@@ -130,8 +130,12 @@ func parserLabel(language string, err error) string {
 	}
 }
 
-// fileHash is the file-level content_hash stored on the per-file outcome row
-// (informational; chunk reuse is driven by per-chunk hashes, ADR-0005).
+// fileHash is the file-level content_hash stored on the per-file outcome row. It is
+// the FR-014 file-level delta key: an incremental reindex treats a file as UNCHANGED
+// when its fresh content hashes to this same value (driving unchanged-file detection),
+// so it MUST stay byte-for-byte identical to job.FileContentHash — the coupling pinned
+// by TestFileHash_MatchesOrchestrator. Per-chunk reuse is a separate mechanism keyed
+// by per-chunk content hashes (ADR-0005).
 func fileHash(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])

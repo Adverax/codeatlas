@@ -214,9 +214,17 @@ WHERE m.job_id = $1 AND c.embedding IS NULL`, jobID).Scan(&n)
 }
 
 // PreviousSnapshot returns the latest active snapshot of a project whose job
-// reached a terminal indexed state (completed or partially_failed), excluding
-// excludeJobID (the in-flight reindex job). It is the FR-014 incremental baseline.
-// found=false means the project has no prior snapshot (first index).
+// reached a terminal indexed state (completed or partially_failed) AND actually
+// recorded per-file outcomes, excluding excludeJobID (the in-flight reindex job). It
+// is the FR-014 incremental baseline. found=false means the project has no usable
+// prior snapshot (first index).
+//
+// The EXISTS file-outcomes guard skips a same-commit FAST-PATH job: that job
+// carried every chunk forward without writing any ingestion_file_outcomes rows, so
+// its PriorFileHashes would be empty and a subsequent new-commit reindex would
+// needlessly re-chunk every file. Skipping it falls back to the most recent job that
+// has a populated per-file baseline (whose carried-forward chunks are still linked),
+// preserving incrementality across fast-path reindexes (ADR-0005).
 func (s *Store) PreviousSnapshot(ctx context.Context, projectID, excludeJobID string) (job.PrevSnapshot, bool, error) {
 	var snap job.PrevSnapshot
 	err := s.pool.QueryRow(ctx, `
@@ -227,6 +235,7 @@ WHERE s.project_id = $1
   AND s.status = 'active'
   AND s.job_id <> $2
   AND jb.status IN ('completed', 'partially_failed')
+  AND EXISTS (SELECT 1 FROM ingestion_file_outcomes fo WHERE fo.job_id = s.job_id)
 ORDER BY s.created_at DESC, s.id DESC
 LIMIT 1`, projectID, excludeJobID).Scan(&snap.SnapshotID, &snap.JobID, &snap.CommitHash)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -294,6 +303,28 @@ WHERE m.job_id = $2
 ON CONFLICT (job_id, chunk_id) DO NOTHING`, newJobID, prevJobID)
 	if err != nil {
 		return 0, fmt.Errorf("store: carry-forward all: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// CopyFileOutcomes copies the previous job's indexed file-outcome rows to newJobID
+// (outcome=indexed, with the prior content_hash and chunk_count) so a carried-forward
+// snapshot keeps a COMPLETE per-file delta baseline for the NEXT reindex (FR-014). It
+// emits NO event — these rows are pure baseline state, never a FileIndexed (AC-039).
+// The same-commit fast path (CarryForwardAll) uses it so its snapshot is not
+// outcome-less: PreviousSnapshot's EXISTS-outcomes guard then keeps it usable and
+// retention cannot age out the last real baseline. The insert is idempotent (ON
+// CONFLICT DO NOTHING). Returns the number of outcome rows copied.
+func (s *Store) CopyFileOutcomes(ctx context.Context, newJobID, prevJobID string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO ingestion_file_outcomes
+    (job_id, file_path, outcome, language, chunk_count, content_hash, recorded_at)
+SELECT $1, file_path, outcome, language, chunk_count, content_hash, recorded_at
+FROM ingestion_file_outcomes
+WHERE job_id = $2 AND outcome = 'indexed'
+ON CONFLICT (job_id, file_path) DO NOTHING`, newJobID, prevJobID)
+	if err != nil {
+		return 0, fmt.Errorf("store: copy file outcomes: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
 }
