@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
+	"github.com/adverax/codeatlas/internal/retrieval/modes"
 	"github.com/adverax/codeatlas/internal/retrieval/search"
 )
 
@@ -69,6 +70,10 @@ type GenerateInput struct {
 	Context              assembly.AssembledContext
 	Conversation         []Turn
 	InsufficientEvidence bool
+	// Mode is the answer mode (CARD-013): standard, risk analysis (FR-009), or
+	// onboarding plan (FR-010). The generator uses it to select the system prompt;
+	// the zero value is the standard grounded-answer prompt.
+	Mode modes.Mode
 	// StartedAt is the wall-clock moment the SubmitQuestion answer path began
 	// (before retrieval). The generator uses it to report the end-to-end answer
 	// latency (retrieve+assemble+generate) for the NFR-002 p95 metric. Zero when
@@ -255,6 +260,11 @@ type SubmitQuestionInput struct {
 	Question string
 	// SnapshotID optionally pins a snapshot; empty uses the project's active one.
 	SnapshotID string
+	// Mode optionally selects a specialized answer mode (CARD-013): ModeRisk
+	// (FR-009) or ModeOnboarding (FR-010). When ModeStandard (the zero value) the
+	// service classifies the question heuristically (modes.Classify) so an
+	// unannotated risk/onboarding question still routes to the right mode.
+	Mode modes.Mode
 }
 
 // SubmitQuestionResult is the retrieval read-path result.
@@ -265,6 +275,10 @@ type SubmitQuestionResult struct {
 	SessionID string
 	// ResolvedQuery is the follow-up-grounded text actually searched with.
 	ResolvedQuery string
+	// Mode is the answer mode that ran (CARD-013): the explicit input mode, or the
+	// heuristically classified mode when the caller left it standard. Echoed so the
+	// client knows whether risk/onboarding shaping was applied.
+	Mode modes.Mode
 	// Chunks are the ranked retrieved chunks.
 	Chunks []search.ChunkHit
 	// Context is the token-budgeted assembled context (FR-013).
@@ -328,13 +342,29 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 
 	resolved := resolveFollowUp(in.Question, conv)
 
+	// CARD-013: resolve the answer mode. An explicit input mode wins; otherwise
+	// classify the question heuristically so an unannotated "what are the risks in
+	// X?" / "onboarding plan" still routes to the specialized flow.
+	mode := in.Mode
+	if mode == modes.ModeStandard {
+		mode = modes.Classify(in.Question)
+	}
+
+	// CARD-013: shape retrieval for the mode. ShapeQuery expands the search text
+	// with mode-relevant keywords (tests/ADRs/error-handling for risk; README/
+	// docker-compose/Makefile/docs for onboarding) and TopK widens the candidate
+	// set so the generation prompt reasons over the whole module/repo shape. The
+	// standard mode is unchanged.
+	queryText := modes.ShapeQuery(mode, resolved.Text)
+	topK := modes.TopK(mode, s.opts.TopK)
+
 	// Retrieve (vector-first). Timed for the NFR-003 latency metric.
 	start := time.Now()
 	hits, err := s.retriever.Retrieve(ctx, search.Request{
 		ProjectID:  in.ProjectID,
 		SnapshotID: in.SnapshotID,
-		QueryText:  resolved.Text,
-		TopK:       s.opts.TopK,
+		QueryText:  queryText,
+		TopK:       topK,
 	})
 	if err != nil {
 		return SubmitQuestionResult{}, fmt.Errorf("query: retrieve: %w", err)
@@ -374,11 +404,17 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 			Context:              assembled,
 			Conversation:         conv.Turns(),
 			InsufficientEvidence: insufficient,
+			Mode:                 mode,
 			StartedAt:            answerStart,
 		})
 		if gerr != nil {
 			return SubmitQuestionResult{}, fmt.Errorf("query: generate answer: %w", gerr)
 		}
+		// CARD-013: deterministically enforce the absence-evidence acceptance
+		// criteria the LLM cannot be relied on for — a "missing tests" risk citing
+		// the module directory (AC-026) and an explicit "no setup docs" onboarding
+		// note (AC-029). No-op for standard mode or the insufficient-evidence path.
+		applyModeShaping(mode, &a, hits)
 		answer = &a
 	}
 
@@ -402,6 +438,7 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 		QuestionID:           questionID,
 		SessionID:            sessionID,
 		ResolvedQuery:        resolved.Text,
+		Mode:                 mode,
 		Chunks:               hits,
 		Context:              assembled,
 		InsufficientEvidence: insufficient,

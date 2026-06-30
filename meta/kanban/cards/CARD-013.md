@@ -75,4 +75,49 @@ Both modes produce standard `AnswerGenerated` events with citations in the same 
 
 ## Worktree notes
 
-—
+Implemented on branch `card/013-risk-onboarding`.
+
+**What was built**
+- New package `internal/retrieval/modes` (owned by this card): the `Mode`
+  discriminator (`standard` / `risk` / `onboarding`), heuristic `Classify`,
+  retrieval-shaping (`ShapeQuery`, `TopK`), the mode-specific generation system
+  prompts (`SystemPrompt`), and pure predicates over retrieved chunks
+  (`HasTestFile`, `HasSetupDoc`, `ModuleDir`). The package imports only
+  `internal/retrieval/search` + stdlib, so it is a leaf both `query` and
+  `generation` depend on without an import cycle (NFR-007 preserved).
+- **Risk mode (FR-009):** retrieval is shaped toward tests/ADRs/error-handling/
+  retries/idempotency/observability/ownership/migration artifacts; the LLM prompt
+  asks for a list of risks, each a cited fact. A deterministic post-step
+  (`query/mode_flows.go`) guarantees a "missing tests" risk citing the module
+  directory when no test-file chunk was retrieved (AC-026) — not left to the LLM.
+- **Onboarding mode (FR-010):** retrieval is shaped toward entry-point docs
+  (README, docker-compose, Dockerfile, Makefile, docs/); the prompt asks for a
+  >=4-step cited plan (run -> read -> study dirs -> business processes -> ask the
+  team). A deterministic post-step guarantees an explicit "no setup docs — ask the
+  team" note when no README/setup chunk was retrieved, without fabricating setup
+  steps (AC-029).
+- **Wiring (stable seam, additive):** `query.SubmitQuestionInput.Mode` +
+  `GenerateInput.Mode`; the service resolves explicit-or-classified mode, shapes the
+  retrieval query/TopK, passes the mode to the generator, and applies the
+  mode-specific answer shaping. `generation.buildMessages` selects the system prompt
+  by mode (one additive branch). Both modes reuse the existing pipeline,
+  citation enforcement (INV-009) and insufficient-evidence path (INV-010)
+  unchanged. **No edits to `internal/retrieval/rerank` or the policy adapter**
+  (CARD-009 / CARD-011 coordination respected).
+- **API (OpenAPI-first):** `api/openapi.yaml` extended with the optional `mode`
+  request field (enum standard|risk|onboarding) and the echoed `mode` response
+  field; `/api/projects/{id}/questions` stays the single auth-gated entry point. An
+  unrecognized mode is a 400.
+
+**Tests** (all green, `-race`, no infra): risk-with-evidence (AC-025/026),
+onboarding plan with steps + no-README graceful (AC-028/029), 403 unauthorized with
+no retrieval (AC-027), heuristic classification, and unit tests for the `modes`
+package. Fakes used for the LLM provider and retriever; httpapi tests wire the REAL
+query service + REAL generator end to end.
+
+**Gates:** `go build ./...` OK, `go vet ./...` clean, `go test ./...` green,
+`go test -race` on touched packages green, `make archcheck` OK.
+
+**UI-PENDING (FR-025-style):** the risk-analysis and onboarding panels need a
+frontend that does not yet exist. Only the BACKEND/API + cited data are delivered
+here; the source-view / onboarding UI is deferred to the UI sprint.

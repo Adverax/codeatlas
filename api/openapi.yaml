@@ -200,6 +200,11 @@ paths:
         follow-up with no prior turn sets `needs_clarification` (no module scope
         is assumed). Before any external LLM call the project's LLM data policy
         is enforced (ADR-0017): `deny_external_llm` short-circuits the call.
+        Pass `mode` to select a specialized answer mode (CARD-013): `risk` for
+        architectural risk analysis (FR-009) or `onboarding` for a step-by-step
+        onboarding plan (FR-010); both reuse this retrieval+generation pipeline and
+        the same cited-answer contract, differing only in retrieval shaping and the
+        LLM prompt. When omitted the service classifies the question heuristically.
       parameters:
         - $ref: '#/components/parameters/ProjectId'
       requestBody:
@@ -346,6 +351,19 @@ components:
           type: string
           format: uuid
           description: Optional; pins a specific snapshot. Defaults to the project's active snapshot.
+        mode:
+          type: string
+          enum: [standard, risk, onboarding]
+          description: >
+            Optional answer mode (CARD-013). `risk` runs architectural risk
+            analysis (FR-009): retrieval is shaped toward tests/ADRs/error-handling/
+            observability artifacts and the answer is a list of risks, each cited
+            (a module with no tests yields a "missing tests" risk citing the module
+            directory). `onboarding` generates a step-by-step onboarding plan
+            (FR-010): retrieval is shaped toward entry-point docs (README,
+            docker-compose, Makefile, docs/) and the answer is a >=4-step cited plan
+            (when no setup docs are indexed the plan says so and points to the team).
+            Omit or `standard` to let the service classify the question heuristically.
     SubmitQuestionResponse:
       type: object
       required:
@@ -358,6 +376,7 @@ components:
         - max_context_tokens
         - truncated
         - context
+        - mode
       properties:
         question_id:
           type: string
@@ -367,6 +386,12 @@ components:
         resolved_query:
           type: string
           description: The follow-up-grounded text retrieval actually searched with.
+        mode:
+          type: string
+          enum: [standard, risk, onboarding]
+          description: >
+            The answer mode that ran (CARD-013): the explicit request mode, or the
+            mode the service classified the question into when none was supplied.
         insufficient_evidence:
           type: boolean
           description: INV-010 — the retrieved evidence is below the sufficiency threshold.

@@ -17,6 +17,7 @@ import (
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
 	"github.com/adverax/codeatlas/internal/retrieval/embed"
 	"github.com/adverax/codeatlas/internal/retrieval/generation"
+	"github.com/adverax/codeatlas/internal/retrieval/modes"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 )
 
@@ -37,6 +38,10 @@ type submitQuestionRequest struct {
 	Question   string `json:"question"`
 	SessionID  string `json:"session_id"`
 	SnapshotID string `json:"snapshot_id"`
+	// Mode optionally selects a specialized answer mode (CARD-013): "risk"
+	// (FR-009) or "onboarding" (FR-010). Omit or "standard" to let the service
+	// classify the question heuristically.
+	Mode string `json:"mode"`
 }
 
 type citationChunk struct {
@@ -86,6 +91,7 @@ type submitQuestionResponse struct {
 	QuestionID           string          `json:"question_id"`
 	SessionID            string          `json:"session_id"`
 	ResolvedQuery        string          `json:"resolved_query"`
+	Mode                 string          `json:"mode"`
 	InsufficientEvidence bool            `json:"insufficient_evidence"`
 	NeedsClarification   bool            `json:"needs_clarification"`
 	ContextTokens        int             `json:"context_tokens"`
@@ -121,12 +127,19 @@ func (h *handlers) submitQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "question is required")
 		return
 	}
+	// CARD-013: reject an unrecognized mode with 400 rather than silently
+	// downgrading. An empty/"standard" mode is valid and triggers classification.
+	if !modes.Valid(req.Mode) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "mode must be one of: standard, risk, onboarding")
+		return
+	}
 
 	res, err := h.svc.SubmitQuestion(r.Context(), query.SubmitQuestionInput{
 		ProjectID:  projectID,
 		SessionID:  req.SessionID,
 		Question:   req.Question,
 		SnapshotID: req.SnapshotID,
+		Mode:       modes.Parse(req.Mode),
 	})
 	if err != nil {
 		// A retrieval timeout (NFR-003 budget / client deadline) is a transient
@@ -173,6 +186,7 @@ func toResponse(res query.SubmitQuestionResult) submitQuestionResponse {
 		QuestionID:           res.QuestionID,
 		SessionID:            res.SessionID,
 		ResolvedQuery:        res.ResolvedQuery,
+		Mode:                 string(res.Mode),
 		InsufficientEvidence: res.InsufficientEvidence,
 		NeedsClarification:   res.NeedsClarification,
 		ContextTokens:        res.Context.TotalTokens,

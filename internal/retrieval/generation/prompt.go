@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
+	"github.com/adverax/codeatlas/internal/retrieval/modes"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 )
 
@@ -32,6 +33,15 @@ Rules:
 // string is the user content prior to masking; the caller masks it when the policy
 // requires it.
 func buildMessages(in query.GenerateInput) (system string, conversation []Message, user string) {
+	// CARD-013: a specialized mode (risk / onboarding) overrides only the system
+	// instruction; the user message (question + numbered chunks) and all downstream
+	// parsing / citation enforcement (INV-009) stay identical, so a risk or a plan
+	// step is just a cited fact. The standard mode keeps the default prompt.
+	system = systemPrompt
+	if p := modes.SystemPrompt(in.Mode); p != "" {
+		system = p
+	}
+
 	conversation = make([]Message, 0, len(in.Conversation)*2)
 	for _, t := range in.Conversation {
 		if strings.TrimSpace(t.Question) != "" {
@@ -53,7 +63,7 @@ func buildMessages(in query.GenerateInput) (system string, conversation []Messag
 		}
 		fmt.Fprintf(&b, " lines %d-%d:\n%s\n\n", c.StartLine, c.EndLine, c.Content)
 	}
-	return systemPrompt, conversation, b.String()
+	return system, conversation, b.String()
 }
 
 // llmAnswer is the structured JSON the LLM is asked to return.
