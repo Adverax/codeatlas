@@ -74,4 +74,41 @@ The **Metrics Calculator** (`internal/evaluation/metrics/**.go`, COMP-029) aggre
 
 ## Worktree notes
 
-—
+Implemented CTX-005 Quality Evaluation under `internal/evaluation/` (new bounded
+context). NFR-007 honoured: the context imports only `internal/platform` and its
+own packages — the retrieval/generation pipeline is reached through the
+`runner.AnswerService` PORT, never by importing `internal/retrieval`. Production
+wiring of that port to CTX-003 belongs in the composition root (app/server) and
+was intentionally left out so this card stays independent; `make archcheck`
+stays green.
+
+Layers:
+- `set/` — EvaluationSet aggregate (AGG-006, COMP-027). INV-013 (`EnsureRunnable`
+  rejects an empty set → `evaluation_set_empty`/409, AC-062) and INV-014
+  (`NewQuestion`/`AddEvaluationQuestion`/`AddQuestion` reject a question with no
+  expected source → `expected_source_required`/422, AC-090). Pure domain; typed
+  `Error` carries API code+status. Property tests for both invariants.
+- `runner/` — Evaluation Runner (COMP-028, CMD-012). Defines the AnswerService
+  port; per-question failure isolation via per-question timeout + panic recovery
+  (AC-064); emits EvaluationStarted (only for non-empty sets) and
+  EvaluationCompleted (with `partial` flag).
+- `metrics/` — Metrics Calculator (COMP-029). Full FR-021 suite
+  (retrieval_precision/recall, answer_groundedness, citation_accuracy,
+  hallucination_rate, no_answer_accuracy, avg_latency_ms, indexing_time_ms,
+  embedding_cost_usd). Macro-averaged; failed and abstain-expected questions
+  handled. Fixture test asserts hand-computed values.
+- `events/` — EVT-017/018/019 outbox event constructors (metrics flattened into
+  the EvaluationCompleted payload).
+- `pgstore.go` — pgx adapter over migration 0009; writes EVT events into the
+  shared outbox in the same tx (ADR-0011). Env-skipped integration test.
+
+Migration `0009_evaluation` (up/down): evaluation_sets, evaluation_questions
+(JSONB CHECK enforcing INV-014 at the DB boundary), evaluation_runs (metrics
+JSONB), evaluation_results — all project-scoped.
+
+No HTTP endpoint added (optional per card); error codes/status are modelled on
+the domain `Error` so a future OpenAPI-first surface maps cleanly.
+
+Gates: `go build ./...` + `-tags=integration` OK; `go test ./...` OK;
+`go test -race ./internal/evaluation/...` OK; `go vet ./...` OK;
+`make archcheck` OK. AC-061/062/063/064/090 covered by tests.
