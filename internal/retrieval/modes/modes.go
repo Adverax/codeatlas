@@ -22,6 +22,7 @@ package modes
 
 import (
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -68,32 +69,60 @@ func Valid(s string) bool {
 	}
 }
 
-// riskCues and onboardingCues are the natural-language signals that classify a
-// question into a specialized mode when the caller did not set one explicitly.
+// wordBounded regexps guard single-word cues that would otherwise false-fire
+// inside longer words:
+//
+//   - "risk" matches "asterisk"/"brisk" via plain Contains
+//   - "onboard" matches "onboarding" mode is fine, but also needs \b so it
+//     doesn't fire on hypothetical compound words
+//   - "new dev" matches "new development" via plain Contains
+//
+// These compiled patterns enforce whole-token matching via \b word boundaries.
 var (
-	riskCues = []string{
-		"risk", "risks", "risky", "vulnerab", "weakness", "fragile",
-		"what could go wrong", "what can go wrong", "failure mode", "tech debt",
-		"technical debt", "code smell",
-	}
-	onboardingCues = []string{
-		"onboard", "onboarding", "new developer", "new dev", "new engineer",
-		"new hire", "new backend", "new teammate", "get started", "getting started",
-		"ramp up", "ramp-up", "get up to speed", "where do i start", "where to start",
-	}
+	riskWordRe    = regexp.MustCompile(`\b(?:risks?|risky|weakness|fragile)\b`)
+	onboardWordRe = regexp.MustCompile(`\b(?:onboard(?:ing)?)\b`)
+	newDevRe      = regexp.MustCompile(`\bnew\s+dev\b`)
 )
+
+// riskPhraseCues are multi-word cues or intentional prefix fragments that
+// cannot plausibly match inside an unrelated word; plain Contains suffices.
+var riskPhraseCues = []string{
+	"vulnerab",
+	"what could go wrong", "what can go wrong", "failure mode", "tech debt",
+	"technical debt", "code smell",
+}
+
+// onboardingPhraseCues are multi-word phrases that are unambiguous as
+// substrings; plain Contains suffices.
+var onboardingPhraseCues = []string{
+	"new developer", "new engineer",
+	"new hire", "new backend", "new teammate", "get started", "getting started",
+	"ramp up", "ramp-up", "get up to speed", "where do i start", "where to start",
+}
 
 // Classify infers a Mode from the question text. It is used only when the caller
 // did not pass an explicit mode. Risk cues take precedence over onboarding cues so
 // "what are the onboarding risks" classifies as risk (the more specific intent).
+//
+// Single-word cues (risk, risks, risky, onboard, onboarding) use word-boundary
+// regexp matching so they do not fire inside longer words ("asterisk", "brisk",
+// "new development"). Multi-word phrase cues are matched with plain Contains.
 func Classify(question string) Mode {
 	q := strings.ToLower(question)
-	for _, c := range riskCues {
+	// Risk: word-bounded single-word tokens first, then phrase cues.
+	if riskWordRe.MatchString(q) {
+		return ModeRisk
+	}
+	for _, c := range riskPhraseCues {
 		if strings.Contains(q, c) {
 			return ModeRisk
 		}
 	}
-	for _, c := range onboardingCues {
+	// Onboarding: word-bounded tokens and the "new dev" phrase first, then phrases.
+	if onboardWordRe.MatchString(q) || newDevRe.MatchString(q) {
+		return ModeOnboarding
+	}
+	for _, c := range onboardingPhraseCues {
 		if strings.Contains(q, c) {
 			return ModeOnboarding
 		}

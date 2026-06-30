@@ -130,7 +130,8 @@ func TestRiskAnalysis_IdentifiesMissingTestsAndADR(t *testing.T) {
 }
 
 // TestRiskAnalysis_FlagsMissingTestsAsRisk covers AC-026: a module with no test files
-// must yield an explicit "missing tests" risk citing the module DIRECTORY.
+// must yield an explicit "missing tests" risk citing the module DIRECTORY. The
+// injected statement is evidence-scoped (retrieval absence), not an absolute claim.
 func TestRiskAnalysis_FlagsMissingTestsAsRisk(t *testing.T) {
 	prov := scriptedProvider{
 		risk: `{"facts":[{"statement":"Reconcile swallows errors by returning nil","citations":[1]}],"reasoning":[],"assumptions":[]}`,
@@ -144,15 +145,19 @@ func TestRiskAnalysis_FlagsMissingTestsAsRisk(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	r := decodeAnswer(t, rec.Body.Bytes())
+	// Look for the injected test-absence risk using evidence-scoped wording
+	// ("indexed sources" / "test coverage could not be confirmed") rather than the
+	// old absolute claim ("missing tests / behavior is unverified").
 	var missing *fact
 	for i := range r.Answer.Facts {
-		if strings.Contains(strings.ToLower(r.Answer.Facts[i].Statement), "missing test") {
+		low := strings.ToLower(r.Answer.Facts[i].Statement)
+		if strings.Contains(low, "indexed sources") || strings.Contains(low, "test coverage could not be confirmed") {
 			missing = &r.Answer.Facts[i]
 			break
 		}
 	}
 	if missing == nil {
-		t.Fatalf("no 'missing tests' risk present: %+v", r.Answer.Facts)
+		t.Fatalf("no test-absence risk present (expected evidence-scoped wording): %+v", r.Answer.Facts)
 	}
 	if len(missing.Citations) == 0 {
 		t.Fatalf("missing-tests risk has no citation")

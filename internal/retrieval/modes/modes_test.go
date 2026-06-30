@@ -41,6 +41,13 @@ func TestClassify(t *testing.T) {
 		{"How do I get started as a new developer?", ModeOnboarding},
 		{"Where is JWT validation implemented?", ModeStandard},
 		{"Explain the onboarding risks", ModeRisk}, // risk precedence
+		// Word-boundary false-positive guards: these must NOT classify as risk/onboarding.
+		{"asterisk", ModeStandard},         // "risk" inside "asterisk" must not fire
+		{"brisk walk", ModeStandard},       // "risk" inside "brisk" must not fire
+		{"new development plan", ModeStandard}, // "new dev" prefix of "development" must not fire
+		// Whole-word positives that must still work after the fix.
+		{"what are the risks in X", ModeRisk},    // "risks" as a whole word
+		{"onboard me to the codebase", ModeOnboarding}, // "onboard" as a whole word
 	}
 	for _, tt := range tests {
 		if got := Classify(tt.q); got != tt.want {

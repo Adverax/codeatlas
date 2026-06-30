@@ -1,0 +1,113 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "CARD-013 — card/013-risk-onboarding (risk + onboarding answer modes, CTX-003)"
+overall_score: 7.5
+risk_level: low
+review_lane: deep
+reviewer: forge:review
+coverage:
+  read:
+    - internal/retrieval/modes/modes.go
+    - internal/retrieval/modes/modes_test.go
+    - internal/retrieval/query/mode_flows.go
+    - internal/retrieval/query/service.go
+    - internal/retrieval/generation/prompt.go
+    - internal/retrieval/generation/generator.go
+    - internal/retrieval/httpapi/handlers.go
+    - internal/retrieval/httpapi/modes_test.go
+    - api/openapi.yaml
+  not_reached:
+    - internal/retrieval/search (ChunkHit shape assumed)
+  confidence: high
+metrics:
+  diff: { files: 9, added: 995, removed: 4 }
+  tests_cover_change: true
+findings:
+  - id: F-001
+    severity: medium
+    category: feature
+    type: risk
+    file: internal/retrieval/query/mode_flows.go
+    line: 50
+    title: "Missing-tests risk over-asserts absolute fact from retrieval absence"
+    description: |
+      ensureMissingTestsRisk injects "no test files were found under <dir>, so the
+      module's behavior is unverified and regressions can ship undetected" whenever
+      no test chunk was RETRIEVED. Retrieval is similarity/TopK-bounded, so absence
+      from the candidate set is not absence from the repo. The claim is cited (INV-009
+      holds) and is an honest absence-inference (not pure fabrication), but the
+      "behavior is unverified" conclusion can be factually wrong when tests exist but
+      were not surfaced, misleading a Tech Lead.
+    suggestion: |
+      Scope the wording to the evidence ("no test files were surfaced in the indexed
+      sources for this module") rather than asserting the module is unverified.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-002
+    severity: medium
+    category: feature
+    type: risk
+    file: internal/retrieval/modes/modes.go
+    line: 91
+    title: "Classify uses substring match — misfires on words containing cue tokens"
+    description: |
+      Classify uses strings.Contains, so "risk" matches "asterisk"/"brisk"/"frisky"
+      and onboarding cues like "new dev" match "new development". An unannotated
+      normal question is then shaped as risk/onboarding and gets a wrong-shaped
+      (still cited) answer. No INV break, but a quality misfire. Explicit risk/
+      onboarding modes are honored correctly (Parse bypasses classification).
+    suggestion: |
+      Match on word boundaries (tokenize, or regexp \brisk\b) for the short single
+      tokens; keep substring only for multi-word phrases.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/mode_flows.go
+    line: 96
+    title: "Directory citation conflates dir path with a chunk's ChunkID"
+    description: |
+      dirCitation sets FilePath to the directory but ChunkID to chunks[0].ChunkID
+      (whose real FilePath is a file). A client resolving ChunkID gets file != dir.
+      It also dodges the prependFact dedup (different FilePath), producing two
+      citations with the same ChunkID.
+    suggestion: |
+      Either clear ChunkID for directory-evidence citations or mark them with a
+      dedicated kind so consumers don't resolve them as chunk-level citations.
+    confidence: high
+    source: static
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/mode_flows.go
+    line: 42
+    title: "Missing-tests dedup needles too narrow"
+    description: |
+      answerMentions only checks "missing test"/"no test". An LLM risk worded "lacks
+      test coverage" / "tests are absent" won't match, yielding a duplicate
+      missing-tests risk.
+    suggestion: Broaden needles or check for the "test" + absence pattern.
+    confidence: high
+    source: static
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/mode_flows.go
+    line: 125
+    title: "prependFact corrupts the rendered Facts/Reasoning/Assumptions layout"
+    description: |
+      prependFact prepends "- <stmt> [dir]\n" ahead of the generator's "Facts:"
+      header in a.Text, so the injected bullet renders above the section header. The
+      structured Facts array is correct; only the human-readable Text is malformed.
+    suggestion: Insert the injected fact under the "Facts:" header instead of the very top.
+    confidence: high
+    source: static
+    status: open

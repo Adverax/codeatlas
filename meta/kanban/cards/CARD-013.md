@@ -121,3 +121,15 @@ query service + REAL generator end to end.
 **UI-PENDING (FR-025-style):** the risk-analysis and onboarding panels need a
 frontend that does not yet exist. Only the BACKEND/API + cited data are delivered
 here; the source-view / onboarding UI is deferred to the UI sprint.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/retrieval/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.5** — INV-009/010 preserved (every injected risk/step cited; deterministic steps honest; authz untouched; 0 critical). 2 important: missing-tests risk over-asserted from retrieval absence; Classify substring misfired (risk↔asterisk, new dev↔new development). → fix.
+- **Review 2/3 — 9.0** — resolved, crit 0, imp 0. Evidence-scoped risk wording; word-boundary classification; dir-citation correctness (empty ChunkID); broadened dedup; under-header text layout.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-024..029 (risk identifies/flags + denies-unauthorized; onboarding plan + no-README graceful) named tests green; mode discriminator + unknown-mode 400.
+- **UI pending (FR-025-style):** risk-analysis + onboarding UI panels need a frontend that does not exist — backend/API + cited data delivered; deferred to the UI sprint.
+- **Deferred minors (follow-up):** tighten dedup needles to absence-phrasings (avoid suppressing the AC-026 dir citation on a coincidental "test coverage" mention); reword the ModuleDir "repository directory" comment (it's the chunks' common prefix).
