@@ -1,6 +1,6 @@
 # CARD-013: Risk analysis + onboarding modes
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P3
 **Category:** feature
 **Estimate:** 2d
@@ -8,12 +8,12 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/013-risk-analysis-onboarding
-**Worktree:** —
+**Worktree:** ../codeatlas-card-013
 **UI pending:** true
 **Source:** meta/architecture/handoff.md#increment-3
 **Depends on:** CARD-007
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T12:08:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —

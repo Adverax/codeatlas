@@ -1,6 +1,6 @@
 # CARD-009: Reranking (optional with fallback)
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P2
 **Category:** feature
 **Estimate:** 2d
@@ -8,11 +8,11 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/009-reranking
-**Worktree:** —
+**Worktree:** ../codeatlas-card-009
 **Source:** meta/architecture/handoff.md#increment-2
 **Depends on:** CARD-008
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T12:08:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —

@@ -1,16 +1,10 @@
 wave: 8
 mode: interactive
-status: pending_confirmation
-active: []
-completed_waves:
-  - {wave: 1, cards: [CARD-001]}
-  - {wave: 2, cards: [CARD-002, CARD-016]}
-  - {wave: 3, cards: [CARD-003]}
-  - {wave: 4, cards: [CARD-004]}
-  - {wave: 5, cards: [CARD-005, CARD-017]}
-  - {wave: 6, cards: [CARD-006, CARD-012, CARD-010]}
-  - {wave: 7, cards: [CARD-008, CARD-007]}
-next_wave:
-  wave: 8
-  cards: [CARD-009, CARD-011, CARD-013, CARD-014, CARD-015]   # final wave; all depend on CARD-007/008 (done); parallel
-last_updated: 2026-06-30T12:05:44Z
+active:
+  - {id: CARD-009, branch: card/009-reranking, worktree: ../codeatlas-card-009}
+  - {id: CARD-011, branch: card/011-llm-policy, worktree: ../codeatlas-card-011}
+  - {id: CARD-013, branch: card/013-risk-onboarding, worktree: ../codeatlas-card-013}
+  - {id: CARD-014, branch: card/014-agent-memory, worktree: ../codeatlas-card-014}
+  - {id: CARD-015, branch: card/015-evaluation, worktree: ../codeatlas-card-015}
+completed_waves: [1,2,3,4,5,6,7]
+last_updated: 2026-06-30T12:08:00Z

@@ -1,6 +1,6 @@
 # CARD-015: Quality Evaluation context
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P3
 **Category:** feature
 **Estimate:** 3d
@@ -8,11 +8,11 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/015-quality-evaluation
-**Worktree:** —
+**Worktree:** ../codeatlas-card-015
 **Source:** meta/architecture/handoff.md#increment-4
 **Depends on:** CARD-007
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T12:08:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —

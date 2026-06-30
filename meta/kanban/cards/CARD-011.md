@@ -1,6 +1,6 @@
 # CARD-011: LLM data policy (allow/deny/mask)
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P2
 **Category:** compliance
 **Estimate:** 2d
@@ -8,11 +8,11 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/011-llm-data-policy
-**Worktree:** —
+**Worktree:** ../codeatlas-card-011
 **Source:** meta/architecture/handoff.md#increment-2
 **Depends on:** CARD-007
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T12:08:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —

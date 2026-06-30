@@ -1,6 +1,6 @@
 # CARD-014: Agent Memory context
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P3
 **Category:** feature
 **Estimate:** 2d
@@ -8,11 +8,11 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/014-agent-memory
-**Worktree:** —
+**Worktree:** ../codeatlas-card-014
 **Source:** meta/architecture/handoff.md#increment-3
 **Depends on:** CARD-007
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T12:08:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —
