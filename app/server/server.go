@@ -13,6 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/adverax/codeatlas/internal/observability/collector"
 	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/platform/config"
@@ -22,6 +25,11 @@ import (
 	"github.com/adverax/codeatlas/internal/projectmanagement/githost"
 	"github.com/adverax/codeatlas/internal/projectmanagement/httpapi"
 	pmrepo "github.com/adverax/codeatlas/internal/projectmanagement/repository"
+	"github.com/adverax/codeatlas/internal/retrieval/assembly"
+	retrievalembed "github.com/adverax/codeatlas/internal/retrieval/embed"
+	retrievalhttp "github.com/adverax/codeatlas/internal/retrieval/httpapi"
+	"github.com/adverax/codeatlas/internal/retrieval/query"
+	"github.com/adverax/codeatlas/internal/retrieval/search"
 )
 
 // Run starts the HTTP server and blocks until ctx is cancelled (e.g. SIGINT /
@@ -107,6 +115,18 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			logger,
 		)
 		httpapi.Mount(protected, pmSvc)
+
+		// CTX-003 Retrieval & Generation endpoints (FR-013/FR-023/NFR-003) on the
+		// auth-gated /api/ subtree. The retrieval read path reads chunks/embeddings
+		// directly from the shared schema (ADR-0007) and embeds the query via
+		// EXT-003 (REST adapter when configured, else a deterministic local
+		// embedder matching the dev ingestion path). Telemetry flows through the
+		// shared collector (COMP-030, ADR-0009).
+		retrievalSvc, rerr := buildRetrievalService(cfg, pool, logger, reg)
+		if rerr != nil {
+			return rerr
+		}
+		retrievalhttp.Mount(protected, retrievalSvc)
 	} else {
 		logger.Warn("auth gateway disabled: no signing key configured; protected routes are not mounted")
 	}
@@ -146,6 +166,48 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		}
 		return nil
 	}
+}
+
+// buildRetrievalService assembles the CTX-003 retrieval read path: the
+// query-embedding client (EXT-003), the pgvector ANN read model over the shared
+// schema (ADR-0007), the context assembler (FR-013), and the Query & Conversation
+// Service (COMP-017, FR-023). The conversation context is kept in-process
+// (sliding window); a Redis-backed store can replace it without touching callers.
+func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, reg *metrics.Registry) (*query.Service, error) {
+	var embedder retrievalembed.Client
+	if cfg.Embedding.Endpoint != "" {
+		rest, err := retrievalembed.NewRESTClient(retrievalembed.RESTOptions{
+			Endpoint: cfg.Embedding.Endpoint,
+			APIKey:   cfg.Embedding.APIKey,
+			Model:    cfg.Embedding.Model,
+			Timeout:  cfg.Embedding.CallTimeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+		embedder = rest
+	} else {
+		logger.Warn("CODEATLAS_EMBEDDING_ENDPOINT unset; query embedding uses the deterministic local embedder (not for production retrieval)")
+		embedder = retrievalembed.NewHashClient()
+	}
+
+	engine, err := search.NewEngine(embedder, search.NewPgVectorStore(pool), search.Options{
+		Timeout: cfg.DB.QueryTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	assembler := assembly.New(assembly.Options{})
+	col := collector.New(logger, reg)
+	return query.NewService(
+		query.NewMemoryStore(0),
+		engine,
+		assembler,
+		col,
+		nil, // generator seam (CARD-007)
+		query.Options{},
+	)
 }
 
 func writeStatus(w http.ResponseWriter, code int, status string) {

@@ -18,6 +18,8 @@ security:
 tags:
   - name: projects
     description: CTX-001 Project Management (FR-001, FR-002, FR-020)
+  - name: retrieval
+    description: CTX-003 Retrieval & Generation (FR-013, FR-023, NFR-003)
 
 paths:
   /api/projects:
@@ -177,6 +179,41 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /api/projects/{id}/questions:
+    post:
+      tags: [retrieval]
+      summary: Submit a question and retrieve context (FR-023)
+      operationId: submitQuestion
+      description: >
+        Submits a natural-language question for a project and returns the
+        token-budgeted retrieved context (vector-first ANN search over the
+        project's active snapshot, FR-013/NFR-003). Maintains short-term
+        conversational context within a session: pass `session_id` to continue a
+        conversation so follow-up questions are resolved against prior turns
+        (FR-023). Requires at least the `viewer` role on the project (FR-019).
+        The LLM answer itself is generated separately (CTX-003 generation,
+        CARD-007); this endpoint returns the assembled context and its citation
+        metadata. When the retrieved evidence is weak the response sets
+        `insufficient_evidence` (INV-010); a follow-up with no prior turn sets
+        `needs_clarification` (no module scope is assumed).
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitQuestionRequest'
+      responses:
+        '200':
+          description: Retrieved context assembled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitQuestionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -273,3 +310,85 @@ components:
           type: string
         message:
           type: string
+    SubmitQuestionRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          minLength: 1
+          description: The natural-language question.
+        session_id:
+          type: string
+          description: >
+            Optional conversation session. Pass the value returned by a prior
+            turn to continue a conversation (FR-023); omit to start fresh.
+        snapshot_id:
+          type: string
+          format: uuid
+          description: Optional; pins a specific snapshot. Defaults to the project's active snapshot.
+    SubmitQuestionResponse:
+      type: object
+      required:
+        - question_id
+        - session_id
+        - resolved_query
+        - insufficient_evidence
+        - needs_clarification
+        - context_tokens
+        - max_context_tokens
+        - truncated
+        - context
+      properties:
+        question_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+        resolved_query:
+          type: string
+          description: The follow-up-grounded text retrieval actually searched with.
+        insufficient_evidence:
+          type: boolean
+          description: INV-010 — the retrieved evidence is below the sufficiency threshold.
+        needs_clarification:
+          type: boolean
+          description: A follow-up referenced prior context but the session had no prior turn (AC-070).
+        context_tokens:
+          type: integer
+          description: Total tokens of the assembled context (never exceeds max_context_tokens, FR-013).
+        max_context_tokens:
+          type: integer
+        truncated:
+          type: boolean
+          description: Whether lower-ranked chunks were dropped to respect the budget.
+        context:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContextChunk'
+    ContextChunk:
+      type: object
+      required: [chunk_id, file_path, start_line, end_line, snapshot_id, score]
+      properties:
+        chunk_id:
+          type: string
+          format: uuid
+        file_path:
+          type: string
+        start_line:
+          type: integer
+        end_line:
+          type: integer
+        symbol_name:
+          type: string
+        language:
+          type: string
+        snapshot_id:
+          type: string
+        commit_hash:
+          type: string
+        score:
+          type: number
+          format: double
+        tokens:
+          type: integer

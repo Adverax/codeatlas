@@ -76,4 +76,51 @@ For the short-term context (FR-023): maintain a per-session list of prior (quest
 
 ## Worktree notes
 
-—
+Implemented CTX-003 Retrieval & Generation retrieval layer under `internal/retrieval/`
+(replaced the doc.go stub's sub-layers; package doc retained).
+
+What was built:
+- **Query & Conversation Service (COMP-017, FR-023)** — `internal/retrieval/query/`.
+  `Service.SubmitQuestion` grounds a question against the session's short-term
+  conversation context (AGG-004 `Conversation` aggregate with a sliding-window
+  invariant), drives retrieve→assemble, and returns retrieved chunks + assembled
+  context. Follow-up resolution (`followup.go`) resolves deictic references
+  ("there") to the prior turn's topic (AC-069) and flags `needs_clarification`
+  when there is no prior turn (AC-070). `Generator` port is the CARD-007 seam;
+  `InsufficientEvidence` is the INV-010 seam (top-score < threshold). In-memory
+  `Store` (Redis-swappable); sessions keyed by (project_id, session_id) so context
+  never leaks across projects (FR-019).
+- **Vector search (COMP-018, vector-first, NFR-003)** — `internal/retrieval/search/`.
+  `Engine` embeds the query then runs pgvector ANN; bounded by an engine timeout
+  (NFR-003 budget). `PgVectorStore` runs the HNSW cosine ANN query (`<=>`,
+  `vector_cosine_ops`, ADR-0013) over the project's ACTIVE snapshot
+  (latest `ingestion_snapshots` → members → chunks), filtered by project_id,
+  returning file_path/line range/symbol/snapshot/commit/score.
+- **Context Assembler (COMP-020, FR-013)** — `internal/retrieval/assembly/`.
+  Greedy token-budgeted assembly; never exceeds `max_context_tokens` or
+  `max_context_chunks` regardless of project size; reserves budget for prior
+  conversation turns; carries citation metadata.
+- **Query embedding (EXT-003 seam)** — `internal/retrieval/embed/`. Own `Client`
+  port + REST adapter (OpenAI-compatible) + deterministic `HashClient` (reproduces
+  the ingestion hash embedder bit-for-bit for dev parity). No ingestion import.
+- **HTTP endpoint (OpenAPI-first)** — `POST /api/projects/{id}/questions`
+  (`internal/retrieval/httpapi/`), mounted on the auth-gated `/api/` subtree;
+  viewer-role project authorization (FR-019), 401/403/400 paths. Spec added to
+  `api/openapi.yaml` first. Wired into `app/server/server.go`.
+
+Cross-context read-model approach (ADR-0007 shared_db): CTX-003 defines its OWN
+read-model row types (`search.ChunkHit`) and queries the CTX-002-owned tables
+(`ingestion_chunks`, `ingestion_chunk_members`, `ingestion_snapshots`) directly via
+pgx SQL — it never imports CTX-002 Go packages. NFR-007 import-guard (`make archcheck`)
+passes; observability via the shared collector (ADR-0009 carve-out).
+
+Tests: assembly token-budget (AC-037) + property test never-exceeds-limit (AC-038);
+conversation follow-up (AC-069) + new-session-fresh (AC-070); engine unit + timeout;
+`TestBenchRetrieval_p95LatencyWithin1s` non-infra p95 gate (AC-079) + an
+`integration`-tagged real-pgvector ANN + p95 test (`pgvector_integration_test.go`,
+seeds via raw SQL, skips without `CODEATLAS_DB_DSN`); embed parity/REST; HTTP
+contract incl. 401/403/400.
+
+Results: `go build ./...` (+`-tags=integration`) OK; `go vet ./...` OK;
+`go test ./...` green; `go test -race ./internal/retrieval/...` green;
+`golangci-lint run ./internal/retrieval/...` 0 issues; `make archcheck` OK.
