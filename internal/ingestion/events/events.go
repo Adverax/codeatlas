@@ -33,6 +33,7 @@ const (
 	TypeIngestionJobCompleted       = "ingestion.job_completed"        // EVT-011
 	TypeIngestionJobPartiallyFailed = "ingestion.job_partially_failed" // EVT-012
 	TypeIngestionJobFailed          = "ingestion.job_failed"           // ADR-0016
+	TypeStaleChunkPruned            = "ingestion.stale_chunk_pruned"   // CMD-014
 )
 
 // --- Payload shapes (domain/events.yml) ---
@@ -118,6 +119,21 @@ type JobFailedPayload struct {
 	FailedAt      time.Time `json:"failed_at"`
 }
 
+// StaleChunkPrunedPayload is the CMD-014 outcome (ADR-0018 bounded retention): an
+// older snapshot fell out of the retention window and the chunks it solely
+// referenced (no longer present in any retained snapshot — typically deleted or
+// replaced files) were pruned from PostgreSQL. It carries no chunk content, only
+// the pruned chunk ids. SnapshotIDOld is the pruned snapshot; SnapshotIDNew is the
+// reindex's active snapshot that superseded it.
+type StaleChunkPrunedPayload struct {
+	ProjectID      string    `json:"project_id"`
+	SnapshotIDOld  string    `json:"snapshot_id_old"`
+	SnapshotIDNew  string    `json:"snapshot_id_new"`
+	PrunedChunkIDs []string  `json:"pruned_chunk_ids"`
+	Count          int       `json:"count"`
+	PrunedAt       time.Time `json:"pruned_at"`
+}
+
 // FailedFileRecord is the INV-004 audit record embedded in EVT-012.
 type FailedFileRecord struct {
 	FilePath     string    `json:"file_path"`
@@ -199,4 +215,11 @@ func (b *Builder) JobPartiallyFailed(p JobPartiallyFailedPayload) (platformevent
 // terminal event (no project status left hanging "running").
 func (b *Builder) JobFailed(p JobFailedPayload) (platformevents.Event, error) {
 	return b.newEvent(TypeIngestionJobFailed, p)
+}
+
+// StaleChunkPruned builds the CMD-014 event. It is written in the SAME transaction
+// as the chunk deletions (ADR-0011, no dual write) so retention pruning and its
+// notification commit atomically.
+func (b *Builder) StaleChunkPruned(p StaleChunkPrunedPayload) (platformevents.Event, error) {
+	return b.newEvent(TypeStaleChunkPruned, p)
 }

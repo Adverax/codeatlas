@@ -2,8 +2,11 @@ package job
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -18,6 +21,10 @@ import (
 	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 )
 
+// defaultSnapshotRetention is the bounded number of snapshots kept per project when
+// none is configured (ADR-0018: active snapshot + 2 prior).
+const defaultSnapshotRetention = 3
+
 // Orchestrator runs a single IngestionJob end to end (COMP-007): clone → detect →
 // per-file ProcessFile (secret gate → chunk/embed) → complete. It owns the
 // pipeline; all I/O is via the ports in ports.go. Per-file failures are isolated
@@ -31,11 +38,16 @@ type Orchestrator struct {
 	indexer     Indexer
 	scanner     *secret.Scanner
 	snapshots   SnapshotStore
+	reindex     ReindexStore
 	observer    Observer
+	logger      *slog.Logger
 	now         func() time.Time
 	// fileConcurrency bounds how many of a single job's files are processed
 	// concurrently (NFR-001 intra-job parallelism, ADR-0015). Always >= 1.
 	fileConcurrency int
+	// snapshotRetention is the bounded number of snapshots kept per project
+	// (ADR-0018). Always >= 1 (the active snapshot is never pruned).
+	snapshotRetention int
 }
 
 // Deps bundles the orchestrator's collaborators.
@@ -48,12 +60,22 @@ type Deps struct {
 	Indexer     Indexer
 	Scanner     *secret.Scanner
 	Snapshots   SnapshotStore
-	Observer    Observer
+	// Reindex is the OPTIONAL incremental-reindex + retention surface (FR-014,
+	// CMD-014). A nil Reindex makes the orchestrator full-index every file with no
+	// retention pruning (CARD-004/005 behaviour).
+	Reindex  ReindexStore
+	Observer Observer
+	// Logger is used for best-effort housekeeping diagnostics (e.g. a non-fatal
+	// retention-prune failure). A nil Logger defaults to slog.Default().
+	Logger *slog.Logger
 	// Now is injectable for deterministic tests; defaults to time.Now().UTC().
 	Now func() time.Time
 	// FileConcurrency bounds intra-job file parallelism (NFR-001, ADR-0015). A
 	// value <= 0 defaults to 8 (ADR-0015 worker_concurrency default).
 	FileConcurrency int
+	// SnapshotRetention is the bounded number of snapshots kept per project
+	// (ADR-0018). A value <= 0 defaults to 3 (active + 2 prior).
+	SnapshotRetention int
 }
 
 // NewOrchestrator builds an orchestrator. A nil Scanner defaults to secret.New();
@@ -68,18 +90,27 @@ func NewOrchestrator(d Deps) *Orchestrator {
 	if d.FileConcurrency <= 0 {
 		d.FileConcurrency = 8
 	}
+	if d.SnapshotRetention <= 0 {
+		d.SnapshotRetention = defaultSnapshotRetention
+	}
+	if d.Logger == nil {
+		d.Logger = slog.Default()
+	}
 	return &Orchestrator{
-		store:           d.Store,
-		cloner:          d.Cloner,
-		credentials:     d.Credentials,
-		exclusions:      d.Exclusions,
-		connections:     d.Connections,
-		indexer:         d.Indexer,
-		scanner:         d.Scanner,
-		snapshots:       d.Snapshots,
-		observer:        d.Observer,
-		now:             d.Now,
-		fileConcurrency: d.FileConcurrency,
+		store:             d.Store,
+		cloner:            d.Cloner,
+		credentials:       d.Credentials,
+		exclusions:        d.Exclusions,
+		connections:       d.Connections,
+		indexer:           d.Indexer,
+		scanner:           d.Scanner,
+		snapshots:         d.Snapshots,
+		reindex:           d.Reindex,
+		observer:          d.Observer,
+		logger:            d.Logger,
+		now:               d.Now,
+		fileConcurrency:   d.FileConcurrency,
+		snapshotRetention: d.SnapshotRetention,
 	}
 }
 
@@ -135,6 +166,21 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 		o.observer.IngestionJobStarted(ctx, j.ProjectID(), j.ID())
 	}
 
+	// 2b. Resolve the incremental-reindex baseline (FR-014, ADR-0005). When a prior
+	// snapshot exists at the SAME commit, take the no-op fast path (AC-040, AC-082):
+	// carry every chunk forward into the new snapshot — no walk, no chunking, zero
+	// EXT-003 calls — and complete with files_indexed=0.
+	baseline, err := o.loadBaseline(ctx, j, ws.CommitHash)
+	if err != nil {
+		return o.hardFail(ctx, j, err)
+	}
+	if baseline.sameCommit {
+		if _, lerr := o.reindex.CarryForwardAll(ctx, j.ID(), baseline.prevJobID); lerr != nil {
+			return fmt.Errorf("orchestrator: carry-forward all: %w", lerr)
+		}
+		return o.complete(ctx, j, builder)
+	}
+
 	// 3. Detect structure + apply exclusions.
 	rules, err := o.exclusions.Rules(ctx, j.ProjectID())
 	if err != nil {
@@ -172,7 +218,7 @@ func (o *Orchestrator) Run(ctx context.Context, jobID string) error {
 			if gctx.Err() != nil {
 				return gctx.Err()
 			}
-			return o.processFile(gctx, &mu, j, builder, c)
+			return o.processFile(gctx, &mu, j, builder, c, baseline)
 		})
 	}
 	if err := grp.Wait(); err != nil {
@@ -222,7 +268,7 @@ func (o *Orchestrator) cloneWorkspace(ctx context.Context, j *IngestionJob) (clo
 // outcome writes are touched by one goroutine at a time (single-writer). The
 // expensive chunk→embed→store work in indexer.Index runs OUTSIDE the lock so
 // files genuinely overlap.
-func (o *Orchestrator) processFile(ctx context.Context, mu *sync.Mutex, j *IngestionJob, b *ingevents.Builder, c detect.Candidate) (err error) {
+func (o *Orchestrator) processFile(ctx context.Context, mu *sync.Mutex, j *IngestionJob, b *ingevents.Builder, c detect.Candidate, baseline reindexBaseline) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			// A panic in one file is isolated and recorded as a failure.
@@ -240,6 +286,21 @@ func (o *Orchestrator) processFile(ctx context.Context, mu *sync.Mutex, j *Inges
 	content, readErr := os.ReadFile(c.AbsPath)
 	if readErr != nil {
 		return o.locked(mu, func() error { return o.recordFailure(ctx, j, b, c.Path, "read", readErr.Error()) })
+	}
+
+	// Incremental reindex (FR-014, ADR-0005): a file whose content hashes to the
+	// same value the previous snapshot recorded is UNCHANGED. Carry its existing
+	// chunks forward into the new snapshot without re-chunking or re-embedding
+	// (NFR-006: zero EXT-003 calls, zero new chunk rows) and emit NO FileIndexed —
+	// only genuinely (re)processed files are reported (AC-039). Deleted files are
+	// never carried forward, so they drop out of the new snapshot (AC-041).
+	if baseline.unchanged(c.Path, fileContentHash(content)) {
+		if o.reindex != nil {
+			if _, lerr := o.reindex.CarryForwardFile(ctx, j.ID(), baseline.prevJobID, c.Path); lerr != nil {
+				return fmt.Errorf("orchestrator: carry-forward %q: %w", c.Path, lerr)
+			}
+		}
+		return nil
 	}
 
 	// Secret pre-chunk gate.
@@ -454,7 +515,91 @@ func (o *Orchestrator) complete(ctx context.Context, j *IngestionJob, b *ingeven
 	} else {
 		o.observer.IngestionJobCompleted(ctx, j.ProjectID(), result)
 	}
+
+	// Enforce bounded N-snapshot retention (ADR-0018, CMD-014) AFTER the job is
+	// durably complete. Best-effort: a prune failure must not fail (and re-run) the
+	// job — see pruneStaleChunks.
+	o.pruneStaleChunks(ctx, j, snapshotID)
 	return nil
+}
+
+// loadBaseline resolves the incremental-reindex baseline from the project's
+// previous snapshot (FR-014). A nil ReindexStore, or a project with no prior
+// snapshot, yields a zero baseline that makes every file a full index.
+func (o *Orchestrator) loadBaseline(ctx context.Context, j *IngestionJob, commit string) (reindexBaseline, error) {
+	if o.reindex == nil {
+		return reindexBaseline{}, nil
+	}
+	prev, ok, err := o.reindex.PreviousSnapshot(ctx, j.ProjectID(), j.ID())
+	if err != nil {
+		return reindexBaseline{}, fmt.Errorf("load previous snapshot: %w", err)
+	}
+	if !ok {
+		return reindexBaseline{}, nil // first index for this project
+	}
+	if prev.CommitHash != "" && prev.CommitHash == commit {
+		return reindexBaseline{prevJobID: prev.JobID, sameCommit: true}, nil
+	}
+	hashes, err := o.reindex.PriorFileHashes(ctx, prev.JobID)
+	if err != nil {
+		return reindexBaseline{}, fmt.Errorf("load prior file hashes: %w", err)
+	}
+	return reindexBaseline{prevJobID: prev.JobID, hashes: hashes}, nil
+}
+
+// pruneStaleChunks runs the retention prune for the just-completed reindex. It is
+// best-effort: the new snapshot is already committed, so a prune error is logged
+// and left for the next reindex (the prune is idempotent) rather than failing the
+// job, which would otherwise re-run the entire pipeline.
+func (o *Orchestrator) pruneStaleChunks(ctx context.Context, j *IngestionJob, newSnapshotID string) {
+	if o.reindex == nil {
+		return
+	}
+	stats, err := o.reindex.PruneStaleChunks(ctx, PruneParams{
+		ProjectID:      j.ProjectID(),
+		JobID:          j.ID(),
+		NewSnapshotID:  newSnapshotID,
+		TriggerEventID: j.TriggerEventID(),
+		Keep:           o.snapshotRetention,
+	})
+	if err != nil {
+		o.logger.WarnContext(ctx, "stale-chunk prune failed",
+			slog.String("project_id", j.ProjectID()),
+			slog.String("job_id", j.ID()),
+			slog.Any("error", err))
+		return
+	}
+	if stats.PrunedSnapshots > 0 || stats.PrunedChunks > 0 {
+		o.observer.StaleChunkPruned(ctx, j.ProjectID(), stats.PrunedSnapshots, stats.PrunedChunks)
+	}
+}
+
+// reindexBaseline is the incremental-reindex baseline (FR-014, ADR-0005) derived
+// from a project's previous snapshot. The zero value (no prior snapshot) makes
+// every file a full index.
+type reindexBaseline struct {
+	prevJobID  string
+	sameCommit bool
+	hashes     map[string]string // file_path -> prior file content_hash (indexed files)
+}
+
+// unchanged reports whether path's fresh content hash matches the prior snapshot's
+// recorded hash for that file (i.e. the file is byte-identical and can be carried
+// forward without re-embedding).
+func (b reindexBaseline) unchanged(path, hash string) bool {
+	if b.hashes == nil {
+		return false
+	}
+	h, ok := b.hashes[path]
+	return ok && h == hash
+}
+
+// fileContentHash is the file-level content hash used for the incremental delta. It
+// MUST match the hash recorded on the per-file outcome row by the indexer
+// (SHA-256 of the raw file bytes) so an unchanged file is detected reliably.
+func fileContentHash(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
 }
 
 // hardFail terminates a job that could not run at all (e.g. clone failed). The

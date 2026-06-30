@@ -454,6 +454,23 @@ func seedProject(t *testing.T, repo *fakeRepo, id string) {
 	repo.projects[id] = p
 }
 
+// TestReindex_RejectsNonExistentProject covers AC-042 (FR-014): TriggerReindex for
+// a project_id that does not exist returns 404 with error code "project_not_found".
+func TestReindex_RejectsNonExistentProject(t *testing.T) {
+	repo := newFakeRepo() // no projects seeded
+	host := fakeHost{meta: githost.RepoMetadata{DefaultBranch: "main"}}
+	h := newServer(t, repo, host)
+
+	rec := do(t, h, http.MethodPost, "/api/projects/missing/reindex", member("missing"),
+		map[string]string{})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (%s)", rec.Code, rec.Body.String())
+	}
+	if e := decodeErr(t, rec); e.Code != "project_not_found" {
+		t.Fatalf("error code = %q, want project_not_found", e.Code)
+	}
+}
+
 // TestConnectRepository_StoresCanonicalURL verifies that the service persists and
 // emits the canonical URL returned by the Git host adapter, NOT the raw input
 // supplied by the caller (NFR-005, SEC-001). A trailing slash in the caller

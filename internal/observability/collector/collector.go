@@ -46,6 +46,8 @@ type Collector struct {
 	filesSkipped      *metrics.Counter
 	filesFailed       *metrics.Counter
 	chunksCreated     *metrics.Counter
+	chunksPruned      *metrics.Counter
+	snapshotsPruned   *metrics.Counter
 	embeddingsCreated *metrics.Counter
 	embeddingsReused  *metrics.Counter
 	ingestionDuration *metrics.Histogram
@@ -76,6 +78,8 @@ func New(logger *slog.Logger, reg *metrics.Registry) *Collector {
 	c.filesSkipped = reg.NewCounter("ingestion_files_skipped_total", "Files skipped during ingestion.", labelNames...)
 	c.filesFailed = reg.NewCounter("ingestion_files_failed_total", "Files that failed indexing.", labelNames...)
 	c.chunksCreated = reg.NewCounter("ingestion_chunks_created_total", "Chunks created during ingestion.", labelNames...)
+	c.chunksPruned = reg.NewCounter("ingestion_chunks_pruned_total", "Stale chunks pruned by retention (CMD-014).", labelNames...)
+	c.snapshotsPruned = reg.NewCounter("ingestion_snapshots_pruned_total", "Snapshots pruned by retention (ADR-0018).", labelNames...)
 	c.embeddingsCreated = reg.NewCounter("ingestion_embeddings_created_total", "Embeddings newly created.", labelNames...)
 	c.embeddingsReused = reg.NewCounter("ingestion_embeddings_reused_total", "Embeddings reused from cache.", labelNames...)
 	c.ingestionDuration = reg.NewHistogram("ingestion_duration_seconds", "Wall-clock duration of an ingestion job.", nil, labelNames...)
@@ -165,6 +169,23 @@ func (c *Collector) FileFailed(ctx context.Context, projectID, path, reason stri
 		slog.String("project_id", projectID),
 		slog.String("path", path),
 		slog.String("reason", reason))
+}
+
+// StaleChunkPruned records a retention prune (CMD-014 / ADR-0018): snapshots that
+// fell out of the bounded retention window and the chunks they orphaned were
+// removed from PostgreSQL. Counts are aggregated across the prune pass.
+func (c *Collector) StaleChunkPruned(ctx context.Context, projectID string, snapshots, chunks int) {
+	if snapshots > 0 {
+		c.snapshotsPruned.Add(float64(snapshots), projectID, ctxIngestion)
+	}
+	if chunks > 0 {
+		c.chunksPruned.Add(float64(chunks), projectID, ctxIngestion)
+	}
+	c.log.LogAttrs(ctx, slog.LevelInfo, "stale_chunks_pruned",
+		slog.String("context", ctxIngestion),
+		slog.String("project_id", projectID),
+		slog.Int("snapshots_pruned", snapshots),
+		slog.Int("chunks_pruned", chunks))
 }
 
 // IngestionJobFailed records a job-level hard failure (e.g. the clone failed

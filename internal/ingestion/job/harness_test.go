@@ -125,10 +125,13 @@ func (m *memStore) eventsOfType(t string) []platformevents.Event {
 	return out
 }
 
-// fakeCloner materialises a fixed file set into a temp workspace.
+// fakeCloner materialises a fixed file set into a temp workspace. commit overrides
+// the resolved HEAD ("" → "deadbeefcafe"), letting reindex tests drive same-commit
+// vs new-commit paths.
 type fakeCloner struct {
-	files map[string]string
-	err   error
+	files  map[string]string
+	commit string
+	err    error
 }
 
 func (f *fakeCloner) Clone(_ context.Context, _ clone.Spec) (clone.Workspace, error) {
@@ -148,7 +151,11 @@ func (f *fakeCloner) Clone(_ context.Context, _ clone.Spec) (clone.Workspace, er
 			return clone.Workspace{}, err
 		}
 	}
-	return clone.Workspace{Dir: dir, CommitHash: "deadbeefcafe"}, nil
+	commit := f.commit
+	if commit == "" {
+		commit = "deadbeefcafe"
+	}
+	return clone.Workspace{Dir: dir, CommitHash: commit}, nil
 }
 
 // staticCreds returns a fixed token (empty is fine for the fake cloner).
@@ -208,6 +215,7 @@ func (nopObserver) IngestionJobFailed(context.Context, string, string, string)  
 func (nopObserver) IngestionJobCompleted(context.Context, string, collector.IngestionResult) {}
 func (nopObserver) IngestionJobPartiallyFailed(context.Context, string, collector.IngestionResult) {
 }
+func (nopObserver) StaleChunkPruned(context.Context, string, int, int) {}
 
 // newOrchestrator wires an orchestrator over the given store, cloner and indexer.
 func newOrchestrator(store *memStore, cloner clone.Cloner, indexer job.Indexer) *job.Orchestrator {

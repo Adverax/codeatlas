@@ -41,6 +41,14 @@ type Config struct {
 	// Prometheus scrapes. It is separate from the main HTTP server so each
 	// process can be scraped independently (NFR-009).
 	WorkerMetricsAddr string `yaml:"worker_metrics_addr"`
+	// SnapshotRetention is the bounded number of snapshots kept per project
+	// (ADR-0018): the active snapshot plus SnapshotRetention-1 prior ones. Older
+	// snapshots are pruned by CMD-014, removing the chunks they orphan. Must be >= 1.
+	SnapshotRetention int `yaml:"snapshot_retention"`
+	// CloneCacheDir is the OPTIONAL local directory backing the EXT-005 clone-archive
+	// cache (COMP-015, ADR-0018). When empty the cache is disabled and every reindex
+	// clones live — EXT-005 is optional and its absence is tolerated (CON-004).
+	CloneCacheDir string `yaml:"clone_cache_dir"`
 	// ProjectsEncryptionKey is the hex-encoded 32-byte (64 hex chars) AES-256 key
 	// used to encrypt repository PATs at rest (CTX-001, FR-001/NFR-005). Optional:
 	// when empty, repository connection is disabled and other endpoints still run.
@@ -182,6 +190,7 @@ func Default() Config {
 		WorkerPoolSize:        10,
 		WorkerFileConcurrency: 8,
 		WorkerMetricsAddr:     ":9091",
+		SnapshotRetention:     3,
 	}
 }
 
@@ -267,6 +276,7 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_RELAY_BATCH_SIZE", &cfg.Relay.BatchSize},
 		{"CODEATLAS_WORKER_POOL_SIZE", &cfg.WorkerPoolSize},
 		{"CODEATLAS_WORKER_FILE_CONCURRENCY", &cfg.WorkerFileConcurrency},
+		{"CODEATLAS_SNAPSHOT_RETENTION", &cfg.SnapshotRetention},
 		{"CODEATLAS_EMBEDDING_BATCH_SIZE", &cfg.Embedding.BatchSize},
 		{"CODEATLAS_EMBEDDING_CONCURRENCY", &cfg.Embedding.Concurrency},
 		{"CODEATLAS_EMBEDDING_MAX_CONCURRENCY", &cfg.Embedding.MaxConcurrency},
@@ -324,14 +334,15 @@ func (c Config) Validate() error {
 	// embedding.max_concurrency is intentionally excluded: a value <= 0 disables
 	// the global concurrent-call cap (unlimited), which is valid in development.
 	positiveInts := map[string]int{
-		"db.max_conns":             c.DB.MaxConns,
-		"redis.pool_size":          c.Redis.PoolSize,
-		"relay.batch_size":         c.Relay.BatchSize,
-		"worker_pool_size":         c.WorkerPoolSize,
-		"worker_file_concurrency":  c.WorkerFileConcurrency,
-		"embedding.batch_size":     c.Embedding.BatchSize,
-		"embedding.concurrency":    c.Embedding.Concurrency,
-		"embedding.max_retries":    c.Embedding.MaxRetries,
+		"db.max_conns":            c.DB.MaxConns,
+		"redis.pool_size":         c.Redis.PoolSize,
+		"relay.batch_size":        c.Relay.BatchSize,
+		"worker_pool_size":        c.WorkerPoolSize,
+		"worker_file_concurrency": c.WorkerFileConcurrency,
+		"snapshot_retention":      c.SnapshotRetention,
+		"embedding.batch_size":    c.Embedding.BatchSize,
+		"embedding.concurrency":   c.Embedding.Concurrency,
+		"embedding.max_retries":   c.Embedding.MaxRetries,
 	}
 	for name, v := range positiveInts {
 		if v <= 0 {

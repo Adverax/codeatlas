@@ -190,17 +190,33 @@ func buildOrchestrator(_ context.Context, cfg config.Config, pool *pgxpool.Pool,
 		resolver = failClosedResolver{}
 	}
 
-	cloner := clone.NewGitCloner(clone.Options{Timeout: 10 * time.Minute})
+	// The chunk store is shared by the indexer (chunk persistence + embedding reuse,
+	// CARD-005) AND by the orchestrator as the incremental-reindex/retention surface
+	// (FR-014, CMD-014). One instance keeps both over the same pool.
+	chunks := chunkstore.New(pool)
+
+	// Wrap the live git cloner with the OPTIONAL EXT-005 clone-archive cache
+	// (COMP-015, ADR-0018). When CloneCacheDir is unset the wrapper is a transparent
+	// pass-through, so EXT-005's absence is tolerated (CON-004).
+	var cloner clone.Cloner = clone.NewGitCloner(clone.Options{Timeout: 10 * time.Minute})
+	if cfg.CloneCacheDir != "" {
+		cloner = clone.NewCachingCloner(cloner, clone.NewFSArchiveCache(cfg.CloneCacheDir))
+		logger.Info("EXT-005 clone-archive cache enabled", slog.String("dir", cfg.CloneCacheDir))
+	}
+
 	return job.NewOrchestrator(job.Deps{
-		Store:           store,
-		Cloner:          cloner,
-		Credentials:     resolver,
-		Exclusions:      store,
-		Connections:     store,
-		Indexer:         buildIndexer(cfg, pool, logger),
-		Snapshots:       store,
-		Observer:        col,
-		FileConcurrency: cfg.WorkerFileConcurrency,
+		Store:             store,
+		Cloner:            cloner,
+		Credentials:       resolver,
+		Exclusions:        store,
+		Connections:       store,
+		Indexer:           buildIndexer(cfg, chunks, logger),
+		Snapshots:         store,
+		Reindex:           chunks,
+		Observer:          col,
+		Logger:            logger,
+		FileConcurrency:   cfg.WorkerFileConcurrency,
+		SnapshotRetention: cfg.SnapshotRetention,
 	})
 }
 
@@ -208,9 +224,7 @@ func buildOrchestrator(_ context.Context, cfg config.Config, pool *pgxpool.Pool,
 // the Indexer seam. The embedding provider is the EXT-003 REST adapter when an
 // endpoint is configured; otherwise a deterministic local embedder is used so the
 // pipeline runs end to end in development without an external API.
-func buildIndexer(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger) job.Indexer {
-	chunks := chunkstore.New(pool)
-
+func buildIndexer(cfg config.Config, chunks *chunkstore.Store, logger *slog.Logger) job.Indexer {
 	var provider embed.Provider
 	if cfg.Embedding.Endpoint != "" {
 		rest, err := embed.NewRESTProvider(embed.RESTOptions{

@@ -94,4 +94,48 @@ Implement bounded N-snapshot retention (ADR-0018) in the Snapshot Archive Store 
 
 ## Worktree notes
 
-—
+### Implementation (golang-pro)
+
+Extended the CTX-002 Ingestion context (no rebuild) with incremental reindex,
+stale-chunk pruning, bounded snapshot retention, and an optional EXT-005 clone
+cache. Did NOT touch internal/ingestion/parse (CARD-012's area).
+
+**Incremental reindex (FR-014, NFR-006) — internal/ingestion/job/orchestrator.go**
+- New optional `ReindexStore` port (job/ports.go). When wired, `Run` loads the
+  project's previous snapshot baseline after start:
+  - Same commit as prev snapshot → fast path (AC-040/AC-082): `CarryForwardAll`
+    links every prior chunk to the new job, no walk, no embedding calls, completes
+    with files_indexed=0.
+  - New commit → per-file delta by file content-hash vs the prior snapshot's
+    `ingestion_file_outcomes.content_hash`. Unchanged files are carried forward
+    (`CarryForwardFile`, 0 EXT-003 calls, no FileIndexed); changed/added files run
+    the existing chunk→embed pipeline (FileIndexed emitted only for them, AC-039);
+    deleted files are never carried forward so they drop out of the new snapshot
+    (AC-041). Per-chunk reuse (AC-049/050) is unchanged — handled by CARD-005's
+    embed/index layer, which already had passing tests.
+
+**Stale-chunk prune + retention (CMD-014, ADR-0018) — internal/ingestion/store/store.go**
+- `PruneStaleChunks` (single tx): ranks active snapshots by recency, retires those
+  beyond `Keep`, deletes only the chunks a pruned snapshot solely references (NOT
+  those still in a retained snapshot), writes a `StaleChunkPruned` outbox event per
+  pruned snapshot (events.go). Idempotent. Run best-effort after job completion (a
+  prune error never fails/re-runs the job). New `StaleChunkPruned` event +
+  collector metric (ingestion_chunks_pruned_total / ingestion_snapshots_pruned_total).
+- PostgreSQL stays authoritative (ADR-0018); retention is configurable
+  (CODEATLAS_SNAPSHOT_RETENTION, default 3).
+
+**EXT-005 clone cache (COMP-015) — internal/ingestion/clone/cache.go**
+- `ArchiveCache` port + nil-tolerant `CachingCloner` (pass-through when absent) +
+  filesystem-backed `FSArchiveCache` reference impl. Falls back to live clone on
+  miss/error. Wired via CODEATLAS_CLONE_CACHE_DIR (optional, off by default).
+
+**Migration** 0006_snapshot_retention.{up,down}.sql: adds
+ingestion_snapshots.status ('active'|'pruned') + pruned_at + partial active index.
+
+**Tests**: AC-039/040/041 unit (job/reindex_test.go, -race), AC-042
+(projectmanagement/httpapi), clone cache unit tests, and integration-tagged
+prune/retention/carry-forward tests (store/prune_integration_test.go) — all
+verified green against a real pgvector/pg16 DB.
+
+**Gate**: `go build ./...` (+ `-tags=integration`), `go test ./...`, `go vet ./...`
+(+ integration), `make archcheck` (NFR-007) all pass. gofmt clean.

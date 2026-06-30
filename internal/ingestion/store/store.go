@@ -18,12 +18,16 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/adverax/codeatlas/internal/ingestion/chunk"
+	ingevents "github.com/adverax/codeatlas/internal/ingestion/events"
+	"github.com/adverax/codeatlas/internal/ingestion/job"
+	platformevents "github.com/adverax/codeatlas/internal/platform/events"
 )
 
 // Store is the pgx-backed chunk repository over the shared pool.
@@ -33,6 +37,10 @@ type Store struct {
 
 // New builds the chunk store over the shared connection pool.
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// Store satisfies the orchestrator's incremental-reindex + retention surface
+// (FR-014, CMD-014). All of its reads/writes stay within CTX-002's own tables.
+var _ job.ReindexStore = (*Store)(nil)
 
 // FindEmbedding returns a previously stored embedding for (project_id,
 // content_hash), the ADR-0005 reuse lookup. A miss returns found=false, nil error.
@@ -203,6 +211,212 @@ WHERE m.job_id = $1 AND c.embedding IS NULL`, jobID).Scan(&n)
 		return 0, fmt.Errorf("store: count missing embeddings: %w", err)
 	}
 	return n, nil
+}
+
+// PreviousSnapshot returns the latest active snapshot of a project whose job
+// reached a terminal indexed state (completed or partially_failed), excluding
+// excludeJobID (the in-flight reindex job). It is the FR-014 incremental baseline.
+// found=false means the project has no prior snapshot (first index).
+func (s *Store) PreviousSnapshot(ctx context.Context, projectID, excludeJobID string) (job.PrevSnapshot, bool, error) {
+	var snap job.PrevSnapshot
+	err := s.pool.QueryRow(ctx, `
+SELECT s.id, s.job_id, s.commit_hash
+FROM ingestion_snapshots s
+JOIN ingestion_jobs jb ON jb.id = s.job_id
+WHERE s.project_id = $1
+  AND s.status = 'active'
+  AND s.job_id <> $2
+  AND jb.status IN ('completed', 'partially_failed')
+ORDER BY s.created_at DESC, s.id DESC
+LIMIT 1`, projectID, excludeJobID).Scan(&snap.SnapshotID, &snap.JobID, &snap.CommitHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return job.PrevSnapshot{}, false, nil
+	}
+	if err != nil {
+		return job.PrevSnapshot{}, false, fmt.Errorf("store: previous snapshot: %w", err)
+	}
+	return snap, true, nil
+}
+
+// PriorFileHashes returns file_path → file content_hash for every file the previous
+// job indexed (the per-file delta baseline, ADR-0005). A current file hashing to the
+// same value is unchanged and may be carried forward without re-embedding.
+func (s *Store) PriorFileHashes(ctx context.Context, prevJobID string) (map[string]string, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT file_path, content_hash
+FROM ingestion_file_outcomes
+WHERE job_id = $1 AND outcome = 'indexed' AND content_hash IS NOT NULL`, prevJobID)
+	if err != nil {
+		return nil, fmt.Errorf("store: prior file hashes: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var path, hash string
+		if err := rows.Scan(&path, &hash); err != nil {
+			return nil, fmt.Errorf("store: scan prior file hash: %w", err)
+		}
+		out[path] = hash
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate prior file hashes: %w", err)
+	}
+	return out, nil
+}
+
+// CarryForwardFile links the previous job's chunks for one unchanged file path to
+// newJobID, so the new snapshot contains them without re-chunking or re-embedding
+// (FR-017, NFR-006). The link is idempotent (ON CONFLICT DO NOTHING). Returns the
+// number of chunk memberships added.
+func (s *Store) CarryForwardFile(ctx context.Context, newJobID, prevJobID, filePath string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO ingestion_chunk_members (job_id, chunk_id)
+SELECT $1, m.chunk_id
+FROM ingestion_chunk_members m
+JOIN ingestion_chunks c ON c.id = m.chunk_id
+WHERE m.job_id = $2 AND c.file_path = $3
+ON CONFLICT (job_id, chunk_id) DO NOTHING`, newJobID, prevJobID, filePath)
+	if err != nil {
+		return 0, fmt.Errorf("store: carry-forward file %q: %w", filePath, err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// CarryForwardAll links ALL of the previous job's chunks to newJobID — the
+// same-commit fast path (AC-040/AC-082): the new snapshot mirrors the prior one
+// with zero new chunks and zero embedding calls.
+func (s *Store) CarryForwardAll(ctx context.Context, newJobID, prevJobID string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO ingestion_chunk_members (job_id, chunk_id)
+SELECT $1, m.chunk_id
+FROM ingestion_chunk_members m
+WHERE m.job_id = $2
+ON CONFLICT (job_id, chunk_id) DO NOTHING`, newJobID, prevJobID)
+	if err != nil {
+		return 0, fmt.Errorf("store: carry-forward all: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// PruneStaleChunks enforces bounded N-snapshot retention (ADR-0018, CMD-014). In a
+// single transaction it: (1) ranks the project's active snapshots by recency,
+// keeping the most recent Keep (the active snapshot is never pruned); (2) for each
+// snapshot beyond the window, deletes the chunks it solely references — those NOT
+// present in any retained snapshot (deleted/replaced files) — leaving chunks still
+// shared with a retained snapshot intact; (3) marks the snapshot pruned; and (4)
+// writes a StaleChunkPruned event per pruned snapshot to the outbox (ADR-0011). It
+// is idempotent: already-pruned snapshots are excluded, so re-running prunes nothing.
+func (s *Store) PruneStaleChunks(ctx context.Context, p job.PruneParams) (job.PruneStats, error) {
+	keep := p.Keep
+	if keep < 1 {
+		keep = 1
+	}
+	var stats job.PruneStats
+	err := s.withinTx(ctx, func(tx pgx.Tx) error {
+		// Snapshot the active window, most-recent first.
+		rows, err := tx.Query(ctx, `
+SELECT id, job_id
+FROM ingestion_snapshots
+WHERE project_id = $1 AND status = 'active'
+ORDER BY created_at DESC, id DESC`, p.ProjectID)
+		if err != nil {
+			return fmt.Errorf("store: rank snapshots: %w", err)
+		}
+		type snapRef struct{ id, jobID string }
+		var active []snapRef
+		for rows.Next() {
+			var sr snapRef
+			if err := rows.Scan(&sr.id, &sr.jobID); err != nil {
+				rows.Close()
+				return fmt.Errorf("store: scan snapshot: %w", err)
+			}
+			active = append(active, sr)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: iterate snapshots: %w", err)
+		}
+		if len(active) <= keep {
+			return nil // window not exceeded: nothing to prune
+		}
+
+		retainedJobIDs := make([]string, 0, keep)
+		for _, sr := range active[:keep] {
+			retainedJobIDs = append(retainedJobIDs, sr.jobID)
+		}
+		toPrune := active[keep:]
+
+		now := time.Now().UTC()
+		builder := ingevents.NewBuilder(p.JobID, p.TriggerEventID)
+		for _, sr := range toPrune {
+			// Delete chunks referenced by this pruned snapshot's job but by NO retained
+			// snapshot (orphaned by retention). Cascade removes their membership rows;
+			// chunks still shared with a retained snapshot are left untouched.
+			delRows, err := tx.Query(ctx, `
+DELETE FROM ingestion_chunks c
+WHERE c.id IN (
+        SELECT m.chunk_id FROM ingestion_chunk_members m WHERE m.job_id = $1
+      )
+  AND NOT EXISTS (
+        SELECT 1 FROM ingestion_chunk_members r
+        WHERE r.chunk_id = c.id AND r.job_id = ANY($2::uuid[])
+      )
+RETURNING c.id`, sr.jobID, retainedJobIDs)
+			if err != nil {
+				return fmt.Errorf("store: delete orphaned chunks: %w", err)
+			}
+			var prunedIDs []string
+			for delRows.Next() {
+				var id string
+				if err := delRows.Scan(&id); err != nil {
+					delRows.Close()
+					return fmt.Errorf("store: scan pruned chunk id: %w", err)
+				}
+				prunedIDs = append(prunedIDs, id)
+			}
+			delRows.Close()
+			if err := delRows.Err(); err != nil {
+				return fmt.Errorf("store: iterate pruned chunk ids: %w", err)
+			}
+
+			// Drop the pruned snapshot's remaining membership rows (chunks that
+			// survived because a retained snapshot still references them).
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM ingestion_chunk_members WHERE job_id = $1`, sr.jobID); err != nil {
+				return fmt.Errorf("store: drop pruned memberships: %w", err)
+			}
+
+			// Retire the snapshot (excluded from future retention passes).
+			if _, err := tx.Exec(ctx,
+				`UPDATE ingestion_snapshots SET status='pruned', pruned_at=$2 WHERE id=$1`,
+				sr.id, now); err != nil {
+				return fmt.Errorf("store: mark snapshot pruned: %w", err)
+			}
+
+			evt, err := builder.StaleChunkPruned(ingevents.StaleChunkPrunedPayload{
+				ProjectID:      p.ProjectID,
+				SnapshotIDOld:  sr.id,
+				SnapshotIDNew:  p.NewSnapshotID,
+				PrunedChunkIDs: prunedIDs,
+				Count:          len(prunedIDs),
+				PrunedAt:       now,
+			})
+			if err != nil {
+				return err
+			}
+			if err := platformevents.Write(ctx, tx, evt); err != nil {
+				return err
+			}
+
+			stats.PrunedSnapshots++
+			stats.PrunedChunks += len(prunedIDs)
+		}
+		return nil
+	})
+	if err != nil {
+		return job.PruneStats{}, err
+	}
+	return stats, nil
 }
 
 func (s *Store) withinTx(ctx context.Context, fn func(tx pgx.Tx) error) (err error) {

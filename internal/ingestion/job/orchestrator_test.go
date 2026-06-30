@@ -216,6 +216,7 @@ func (o *countingObserver) IngestionJobCompleted(context.Context, string, collec
 }
 func (o *countingObserver) IngestionJobPartiallyFailed(context.Context, string, collector.IngestionResult) {
 }
+func (o *countingObserver) StaleChunkPruned(context.Context, string, int, int) {}
 
 // TestIngestion_HardFailUsesJobFailedObserver (F-005): a hard failure (clone
 // failed) records the dedicated IngestionJobFailed observer metric, NOT the
