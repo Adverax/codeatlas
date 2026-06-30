@@ -1,6 +1,6 @@
 # CARD-007: Answer generation + LLM ACL + citations
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P1
 **Category:** feature
 **Estimate:** 3d
@@ -8,16 +8,16 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/007-answer-generation-citations
-**Worktree:** ../codeatlas-card-007
+**Worktree:** —
 **UI pending:** true
 **Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-006
-**Review score:** —
+**Review score:** 9.0
 **Started:** 2026-06-30T07:06:00Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-30T04:20:00Z
+**Actual:** 0.0d
+**Merge commit:** 6a8ead2
 **Blocked by:** —
 
 ## What to implement
