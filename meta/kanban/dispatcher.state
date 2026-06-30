@@ -1,14 +1,13 @@
 wave: 6
 mode: interactive
-status: pending_confirmation
-active: []
+active:
+  - {id: CARD-006, phase: implementation, branch: card/006-vector-retrieval, worktree: ../codeatlas-card-006, started: 2026-06-30T01:46:00Z}
+  - {id: CARD-010, phase: implementation, branch: card/010-incremental-reindex, worktree: ../codeatlas-card-010, started: 2026-06-30T01:46:00Z}
+  - {id: CARD-012, phase: implementation, branch: card/012-ast-chunking, worktree: ../codeatlas-card-012, started: 2026-06-30T01:46:00Z}
 completed_waves:
   - {wave: 1, cards: [CARD-001], smoke_test: pass}
   - {wave: 2, cards: [CARD-002, CARD-016], smoke_test: pass}
   - {wave: 3, cards: [CARD-003], smoke_test: pass}
   - {wave: 4, cards: [CARD-004], smoke_test: pass}
   - {wave: 5, cards: [CARD-005, CARD-017], smoke_test: pass}
-next_wave:
-  wave: 6
-  cards: [CARD-006, CARD-010, CARD-012]   # all depend on CARD-005 (done); parallel
-last_updated: 2026-06-29T18:55:32Z
+last_updated: 2026-06-30T01:46:00Z
