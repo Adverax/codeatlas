@@ -115,3 +115,15 @@ Results: `go build ./...`, `go test ./...` (incl. `-race` on parse/chunk/index),
 `go vet ./...`, and `make archcheck` (cmd/archcheck) all green. NFR-007 holds —
 new sub-packages live under `internal/ingestion` and import only `chunk`/`astx`
 within the same context plus the stdlib.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` + `go test` + `-race ./internal/ingestion/parse/... ./internal/ingestion/chunk/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 8.5** — robustness verified (adversarial no-panic across all 3 parsers; content_hash intact). 1 important: Java text blocks (""") not masked → valid Java can mis-split. → fix.
+- **Review 2/3 — 9.0** — resolved, crit 0, imp 0. Text-block masking (offset-safe, EOF-bounded, ordered before empty-string case); SQL E-string backslash escape (bound-safe).
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-013/014/015 named tests green (Go symbols, Go parse-error→text_fallback, SQL DDL statement-level).
+- **Deferred minor (follow-up):** SQL skipQuoted now assumes E-string backslash semantics for ALL single-quoted strings — a standard-SQL literal ending in `\` (e.g. `'C:\'`) could over-run; scope the escape to `E'...'` strings.
+- **Note:** added an additive `Metadata` field to the Chunk aggregate (NOT in content_hash, ADR-0005 preserved); one superseded SQL assertion adapted in index_test.go.

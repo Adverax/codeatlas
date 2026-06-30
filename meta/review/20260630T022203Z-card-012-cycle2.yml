@@ -1,0 +1,41 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "card/012-ast-chunking (cycle 2) — internal/ingestion/parse/**, chunk/chunk.go, index/index_test.go"
+overall_score: 9.0
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+coverage:
+  read: ["internal/ingestion/parse/javaast/javaast.go", "internal/ingestion/parse/sqlast/sqlast.go", "internal/ingestion/parse/goast/goast.go", "internal/ingestion/parse/astx/astx.go", "internal/ingestion/parse/parse.go", "internal/ingestion/parse/parse_ast_test.go", "internal/ingestion/chunk/chunk.go", "internal/ingestion/index/index_test.go"]
+  not_reached: []
+  confidence: high
+metrics:
+  diff: { files: 2, added: 72, removed: 4 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+root_causes: []
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/parse/sqlast/sqlast.go
+    line: 117
+    title: "Backslash-as-escape assumes E-string semantics for all single-quoted strings"
+    description: |
+      skipQuoted now treats \<char> as an escape inside ANY single-quoted string. In
+      standard-conforming SQL (Postgres default since 9.1) backslash is a literal, so a
+      literal ending in a backslash (e.g. 'C:\') would have its closing quote consumed and
+      the scan would over-run into the next statement, potentially merging two statements
+      into one chunk. This is the inverse of the E-string bug it fixes; bounded, non-crashing,
+      and unlikely in DDL migrations, but a behavior tradeoff worth noting.
+    suggestion: |
+      Optionally gate backslash escaping on an E'' prefix (only treat \ as escape when the
+      string literal is introduced by E/e), matching Postgres standard_conforming_strings.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

@@ -416,6 +416,26 @@ func mask(src string) string {
 			}
 			blank(i, end)
 			i = end
+		case i+2 < n && b[i] == '"' && b[i+1] == '"' && b[i+2] == '"':
+			// Java 15+ text block """...""": find the closing """ and blank the
+			// interior (preserving newlines/length so offsets stay aligned).
+			// Must be checked before the single-'"' case below.
+			j := i + 3
+			found := false
+			for j < n {
+				if j+2 < n && b[j] == '"' && b[j+1] == '"' && b[j+2] == '"' {
+					j += 3
+					found = true
+					break
+				}
+				j++
+			}
+			if found {
+				blank(i+3, j-3) // blank interior; keep both """ delimiters
+			} else {
+				blank(i+3, n) // unterminated text block: blank to end
+			}
+			i = j
 		case b[i] == '"' || b[i] == '\'':
 			q := b[i]
 			j := i + 1

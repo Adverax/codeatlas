@@ -1,0 +1,60 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "card/012-ast-chunking — AST-aware chunking Go/Java/SQL (CARD-012, CTX-002)"
+overall_score: 8.5
+risk_level: low
+review_lane: deep
+reviewer: forge:review
+coverage:
+  read: ["internal/ingestion/parse/", "internal/ingestion/chunk/chunk.go", "internal/ingestion/index/index_test.go"]
+  not_reached: ["downstream embed/store callers of chunk.Metadata"]
+  confidence: high
+metrics:
+  diff: { files: 8, added: 1791, removed: 28 }
+  tests_cover_change: true
+  hotspots: []
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/parse/javaast/javaast.go
+    line: 419
+    title: "Text blocks (\"\"\") not masked"
+    description: |
+      mask() handles // /* */ "..." '...' but not Java 15+ text blocks (\"\"\").
+      A text block containing { } or " exposes its body to brace matching, which
+      can mis-split or push a valid file to ErrUnbalanced -> text_fallback.
+      Failure mode is safe (no crash). Limitation is undocumented.
+    suggestion: |
+      Add a \"\"\" case in mask() that blanks to the closing \"\"\", or add text
+      blocks to the documented limitations in the package doc.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/parse/javaast/javaast.go
+    line: 330
+    title: "Stereotype detection matches simple annotation name"
+    description: |
+      A non-Spring @Service/@Repository from another package is still tagged.
+      Metadata-only impact.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/ingestion/parse/sqlast/sqlast.go
+    line: 114
+    title: "skipQuoted ignores backslash escapes (E-strings)"
+    description: |
+      Only doubled-quote escaping handled; E'it\'s' closes early. May mis-split,
+      never crashes.
+    confidence: medium
+    source: static
+    status: open

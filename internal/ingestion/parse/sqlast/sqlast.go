@@ -114,6 +114,14 @@ func skipBlockComment(s string, i int) int {
 func skipQuoted(s string, i int, q byte) int {
 	i++ // opening quote
 	for i < len(s) {
+		if q == '\'' && s[i] == '\\' {
+			// Backslash escape inside single-quoted strings (e.g. Postgres
+			// E-strings: E'it\'s'). Treat \<char> as a single escaped unit so
+			// the quote after the backslash is not mistaken for the closing
+			// delimiter.
+			i += 2
+			continue
+		}
 		if s[i] == q {
 			// SQL doubles a quote to escape it.
 			if i+1 < len(s) && s[i+1] == q {

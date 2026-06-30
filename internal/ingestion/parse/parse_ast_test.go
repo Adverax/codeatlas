@@ -434,6 +434,67 @@ func TestIngestion_JavaFallsBackOnUnbalancedBraces(t *testing.T) {
 	}
 }
 
+// TestJavaAST_TextBlockWithBracesAndQuotes verifies that Java 15+ text blocks
+// ("""...""") are correctly masked so embedded braces and double-quotes do not
+// leak into brace matching. A valid class whose method contains a text block
+// with '{', '}' and '"' must parse as structural chunks (not text_fallback)
+// and must yield the expected class+method boundaries.
+func TestJavaAST_TextBlockWithBracesAndQuotes(t *testing.T) {
+	t.Parallel()
+	src := `package com.example;
+
+public class TextBlockDemo {
+    public String template() {
+        String html = """
+            <html>
+                <body>{"key": "value"}</body>
+            </html>
+            """;
+        return html;
+    }
+}
+`
+	chunks, err := parse.Chunk("p", "TextBlockDemo.java", "java", []byte(src))
+	if err != nil {
+		t.Fatalf("Chunk: %v", err)
+	}
+	// Must not fall back to text_fallback — structural parsing must succeed.
+	for _, c := range chunks {
+		if c.Type() == chunk.TypeTextFallback {
+			t.Fatalf("got text_fallback; text block with braces/quotes inside method caused mis-split or ErrUnbalanced")
+		}
+	}
+	// Class must be found as a structural java_class chunk.
+	cls := findBySymbol(chunks, "TextBlockDemo")
+	if cls == nil || cls.Type() != chunk.TypeJavaClass {
+		t.Fatalf("expected java_class chunk for TextBlockDemo, got %+v", cls)
+	}
+	// Method must be found as a structural java_method chunk.
+	method := findBySymbol(chunks, "template")
+	if method == nil || method.Type() != chunk.TypeJavaMethod {
+		t.Fatalf("expected java_method chunk for template, got %+v", method)
+	}
+	if method.Meta(astx.MetaClassName) != "TextBlockDemo" {
+		t.Fatalf("template class_name = %q, want TextBlockDemo", method.Meta(astx.MetaClassName))
+	}
+}
+
+// TestSQL_EStringBackslashEscape verifies that a Postgres E-string containing a
+// backslash-escaped single quote (E'it\'s') is not split mid-string. Without
+// the fix, skipQuoted would treat \' as a closing quote, producing two chunks
+// instead of one.
+func TestSQL_EStringBackslashEscape(t *testing.T) {
+	t.Parallel()
+	sql := `SELECT E'it\'s a test' AS note FROM dual;`
+	chunks, err := parse.Chunk("p", "0001_test.sql", "sql", []byte(sql))
+	if err != nil {
+		t.Fatalf("Chunk: %v", err)
+	}
+	if len(chunks) != 1 {
+		t.Fatalf("got %d chunks, want 1 — statement must not be split at the backslash-escaped quote", len(chunks))
+	}
+}
+
 // TestSQL_ViewFunctionTriggerAndAlter exercises the remaining DDL classifications
 // and dollar-quoted function bodies (the ';' inside the body must not split it).
 func TestSQL_ViewFunctionTriggerAndAlter(t *testing.T) {
