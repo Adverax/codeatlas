@@ -1,6 +1,6 @@
 # CARD-006: Vector retrieval + query/conversation + context assembler
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P1
 **Category:** feature
 **Estimate:** 3d
@@ -8,14 +8,14 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/006-vector-retrieval-query
-**Worktree:** ../codeatlas-card-006
+**Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-1
 **Depends on:** CARD-005
-**Review score:** —
+**Review score:** 9.0
 **Started:** 2026-06-30T01:46:00Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-30T02:45:29Z
+**Actual:** 0.0d
+**Merge commit:** beb2488
 **Blocked by:** —
 
 ## What to implement

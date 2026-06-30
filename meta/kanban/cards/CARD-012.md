@@ -1,6 +1,6 @@
 # CARD-012: AST-aware chunking (Go/Java/SQL)
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P2
 **Category:** feature
 **Estimate:** 3d
@@ -8,14 +8,14 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/012-ast-chunking
-**Worktree:** ../codeatlas-card-012
+**Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-3
 **Depends on:** CARD-005
-**Review score:** —
+**Review score:** 9.0
 **Started:** 2026-06-30T01:46:00Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-30T02:24:31Z
+**Actual:** 0.0d
+**Merge commit:** c4ec9a1
 **Blocked by:** —
 
 ## What to implement

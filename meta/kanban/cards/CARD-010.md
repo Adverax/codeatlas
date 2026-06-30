@@ -1,6 +1,6 @@
 # CARD-010: Incremental reindex + content-hash reuse + snapshot retention
 
-**Status:** in_progress
+**Status:** done
 **Priority:** P2
 **Category:** feature
 **Estimate:** 2d
@@ -8,14 +8,14 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/010-incremental-reindex
-**Worktree:** ../codeatlas-card-010
+**Worktree:** —
 **Source:** meta/architecture/handoff.md#increment-2
 **Depends on:** CARD-005
-**Review score:** —
+**Review score:** 9.0
 **Started:** 2026-06-30T01:46:00Z
-**Closed:** —
-**Actual:** —
-**Merge commit:** —
+**Closed:** 2026-06-30T02:58:00Z
+**Actual:** 0.0d
+**Merge commit:** 5e7b461
 **Blocked by:** —
 
 ## What to implement
