@@ -118,3 +118,14 @@ end-to-end storage->enforcement tests plus a small testability refactor of the a
 Gates: `go build ./...` + `go build -tags=integration ./...` OK; `go vet ./...` clean;
 `go test ./...` (incl. `-race`) green without infra; `make archcheck` OK (only the sanctioned
 platform/observability cross-imports).
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `go vet` + `make archcheck` PASSED.
+- **Audit finding:** CARD-011's production behavior was ALREADY implemented — storage+validation by CARD-003 (AC-059/060), enforcement by CARD-007 (deny short-circuit/mask-redact/allow, AC-058), policyAdapter end-to-end wiring in app/server. This card closes it with end-to-end storage→enforcement tests + a testability port refactor (llmPolicyReader).
+- **Review 1/1 — 9.0** — crit 0, imp 0. E2E tests genuine (real Generator+policyAdapter, only DB/LLM faked): deny → 0 EXT-002 calls (counter), mask → secret ABSENT from captured payload, store-error → fail-closed. Port refactor behavior-preserving.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-058/059/060 + the new storage→enforcement e2e tests green (13 named tests across CARD-003/007/011).
+- **Deferred minor (follow-up):** the mask-test structure assertion is satisfied by the unmasked system prompt — strengthen to assert a user-message-only non-secret token survives masking.
