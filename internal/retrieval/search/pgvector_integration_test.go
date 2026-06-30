@@ -161,13 +161,64 @@ func TestPgVectorANN_ScopedToProject(t *testing.T) {
 	}
 }
 
-// TestBenchRetrieval_p95LatencyWithin1s_Integration measures p95 ANN latency over a
-// seeded corpus against real pgvector/HNSW and asserts the NFR-003 ≤1s budget
-// (AC-079). Corpus size is bounded by CODEATLAS_ANN_CORPUS (default 2000) so CI
-// stays fast; point it at 100000 for the full-scale baseline.
-func TestBenchRetrieval_p95LatencyWithin1s_Integration(t *testing.T) {
+// TestPgVectorANN_FullRecallUnderMultiProject is the filtered-ANN recall assertion.
+// With more than one project sharing the global HNSW index, querying one project
+// must return EXACTLY that project's chunks AND a full TopK when the project has at
+// least TopK chunks — i.e. the project/snapshot filter must not silently shrink the
+// result below TopK (which a naive post-filter over a global HNSW scan would do).
+// This exercises the explicit c.project_id predicate plus strict-order iterative
+// scan and is the correctness assertion that matters at the default ~few-thousand
+// chunk scale.
+func TestPgVectorANN_FullRecallUnderMultiProject(t *testing.T) {
 	pool, ctx := connectDB(t)
-	corpus := 2000
+	const perProject = 60
+	const topK = 20
+
+	alpha := make([]string, perProject)
+	beta := make([]string, perProject)
+	for i := 0; i < perProject; i++ {
+		alpha[i] = fmt.Sprintf("alpha project chunk %d about subsystem %d", i, i%7)
+		beta[i] = fmt.Sprintf("beta project chunk %d about subsystem %d", i, i%7)
+	}
+	pAlpha := seedSnapshot(t, ctx, pool, alpha)
+	_ = seedSnapshot(t, ctx, pool, beta)
+
+	store := search.NewPgVectorStore(pool)
+	emb := embed.NewHashClient()
+	// Query with a beta-flavoured vector against the ALPHA project: the filter must
+	// still surface a full TopK of alpha chunks, never a beta chunk.
+	qvec, _ := emb.EmbedQuery(ctx, "beta project chunk 0 about subsystem 0")
+	hits, err := store.SearchByVector(ctx, search.VectorQuery{ProjectID: pAlpha, Vector: qvec, TopK: topK})
+	if err != nil {
+		t.Fatalf("SearchByVector: %v", err)
+	}
+	if len(hits) != topK {
+		t.Fatalf("filtered ANN recall: got %d hits, want full TopK=%d (project has %d chunks)", len(hits), topK, perProject)
+	}
+	for _, h := range hits {
+		if !strings.Contains(h.Content, "alpha project") {
+			t.Errorf("recall leak: got %q, want only the queried (alpha) project's chunks", h.Content)
+		}
+	}
+}
+
+// TestBenchRetrieval_p95LatencyWithin1s is the authoritative AC-079 gate (NFR-003):
+// it measures p95 ANN latency against the REAL pgvector/HNSW path (not a brute-force
+// fake) and asserts the <=1s budget.
+//
+// Lane disposition:
+//   - DEFAULT (CI integration lane): runs at 5000 chunks (overridable via
+//     CODEATLAS_ANN_CORPUS env var). This validates the genuine HNSW+filter path
+//     and the p95<=1s assertion at an achievable scale on every integration run.
+//   - LOAD lane: set CODEATLAS_ANN_CORPUS=100000 in a perf/load environment to
+//     exercise the full NFR-003 100k-scale baseline. The 100k figure is intentionally
+//     NOT asserted in CI — CI proves correctness of the HNSW+filter path and p95 at
+//     the smaller scale; the load lane proves the 100k baseline.
+//
+// Requires CODEATLAS_DB_DSN; skips cleanly without it so the unit suite stays green.
+func TestBenchRetrieval_p95LatencyWithin1s(t *testing.T) {
+	pool, ctx := connectDB(t)
+	corpus := 5000
 	if v := os.Getenv("CODEATLAS_ANN_CORPUS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			corpus = n

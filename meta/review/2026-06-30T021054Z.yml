@@ -1,0 +1,171 @@
+version: 1
+generated_at: "2026-06-30T02:10:54Z"
+target: "card/006-vector-retrieval @ codeatlas-card-006 (CARD-006 CTX-003 retrieval)"
+overall_score: 7.0
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+
+coverage:
+  read:
+    - api/openapi.yaml
+    - app/server/server.go
+    - internal/retrieval/assembly/
+    - internal/retrieval/embed/
+    - internal/retrieval/httpapi/
+    - internal/retrieval/query/
+    - internal/retrieval/search/
+    - internal/platform/auth/principal.go
+    - internal/platform/migrate/migrations/0004_ingestion.up.sql
+    - internal/platform/migrate/migrations/0005_chunks.up.sql
+  not_reached:
+    - actual EXPLAIN ANALYZE of the pgvector query at 100k scale (no live DB)
+    - cmd/archcheck rule set (trusted via import grep)
+  confidence: high
+
+metrics:
+  diff: { files: 18, added: 2501, removed: 1 }
+  tests_cover_change: true
+  hotspots: ["internal/retrieval/search/pgvector.go"]
+  cochange_missing: []
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: high
+    category: tech-debt
+    type: bug
+    file: internal/retrieval/query/conversation.go
+    line: 120
+    title: "MemoryStore returns shared *Conversation pointer; concurrent same-session requests race"
+    description: |
+      MemoryStore.Load returns the stored *Conversation pointer; SubmitQuestion then
+      mutates it via conv.AddTurn and Save. Two concurrent SubmitQuestion calls for the
+      same (project_id, session_id) get the same pointer and call AddTurn concurrently
+      on the same turns slice — a data race plus a lost-update. The mutex only guards
+      the map, not the aggregate. The -race suite passes because no test issues two
+      concurrent requests on one session.
+    suggestion: |
+      Return a deep copy from Load (copy turns), or hold the store lock for the whole
+      load->mutate->save sequence, or make AddTurn/Save atomic under the store lock.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-002
+    severity: medium
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 36
+    title: "Filtered ANN via JOIN may bypass HNSW or under-return below TopK in shared multi-project DB"
+    description: |
+      The search constrains candidates to the active job's chunks through a JOIN
+      (members.job_id) and then ORDER BY embedding <=> $3 LIMIT $4. The HNSW index is
+      global over all projects' chunks (no project predicate). The planner can either
+      (a) ignore HNSW and exact-sort the project's chunks (correct, but the code comment
+      "HNSW serves the ORDER BY in a single round-trip" is then false and perf at 100k is
+      unverified), or (b) use the HNSW scan and post-filter to the project — without
+      hnsw.iterative_scan (added in pgvector 0.8, default OFF) this can return far fewer
+      than TopK chunks when the project is a small fraction of the corpus, a silent recall
+      collapse that degrades answers.
+    suggestion: |
+      EXPLAIN ANALYZE the query at 100k chunks with several projects present; if HNSW is
+      used, enable hnsw.iterative_scan = strict_order (pg16/pgvector 0.8) or restructure so
+      the ANN runs over a project-scoped candidate set (e.g. partial/per-project index or a
+      pre-filtered CTE materialized before the ORDER BY).
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: internal/retrieval/search/pgvector_integration_test.go
+    line: 168
+    title: "AC-079 (p95 <=1s at 100k via HNSW) not asserted by any default-run test"
+    description: |
+      The non-infra TestBenchRetrieval_p95LatencyWithin1s uses a brute-force in-memory
+      store (not the HNSW path), and the integration counterpart defaults to a 2000-chunk
+      corpus (100k only when CODEATLAS_ANN_CORPUS is set). So the NFR-003 budget over the
+      real HNSW + project-filter path at the stated 100k scale is never validated in CI.
+    suggestion: |
+      Add a CI lane that runs the integration p95 test with CODEATLAS_ANN_CORPUS=100000,
+      or document the gap explicitly in the card and trace.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: bug
+    file: internal/retrieval/httpapi/handlers.go
+    line: 80
+    title: "Whitespace-only question returns 500 instead of 400"
+    description: |
+      The handler rejects only req.Question == "". A question of "   " passes, the service
+      trims it and returns a generic error, and the handler maps every service error to 500
+      retrieval_failed. A blank-ish question should be a 400 invalid_request.
+    suggestion: |
+      Trim before the empty check in the handler (strings.TrimSpace(req.Question) == "").
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/httpapi/handlers.go
+    line: 91
+    title: "All service errors collapse to 500; ctx-deadline and 500 absent from OpenAPI"
+    description: |
+      svc.SubmitQuestion errors (including a context deadline from the NFR-003 timeout) all
+      map to 500. A retrieval timeout is arguably 503/504. Also the /questions endpoint
+      (and siblings) do not list 500 in api/openapi.yaml, so the implemented error is
+      undocumented.
+    suggestion: |
+      Distinguish context.DeadlineExceeded -> 503 with Retry-After; add a 500 response to
+      the spec for completeness.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-006
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/followup.go
+    line: 12
+    title: "Deictic regex over-broad (it/this/that) mis-scopes self-contained questions"
+    description: |
+      deicticRe matches it/its/this/that/these/those/them/they/their as whole words. A
+      self-contained question like "How does this project handle auth?" is flagged as a
+      follow-up and gets the prior turn's topic prepended, mis-scoping retrieval.
+    suggestion: |
+      Tighten the heuristic (e.g. require the deictic to be the question's only subject /
+      no other noun phrase), or gate prepending on a low base-retrieval signal.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+  - id: F-007
+    severity: low
+    category: compliance
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 41
+    title: "No defense-in-depth c.project_id = $1 filter on the chunk scan"
+    description: |
+      Project scoping relies solely on the snapshot->job->member join chain. Correct today,
+      but an extra explicit c.project_id = $1 predicate would harden against any future
+      member/job mislink and document the tenant boundary at the row level.
+    suggestion: |
+      Add AND c.project_id = $1 to the SELECT (also helps the planner prune).
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open

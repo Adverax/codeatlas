@@ -124,3 +124,16 @@ contract incl. 401/403/400.
 Results: `go build ./...` (+`-tags=integration`) OK; `go vet ./...` OK;
 `go test ./...` green; `go test -race ./internal/retrieval/...` green;
 `golangci-lint run ./internal/retrieval/...` 0 issues; `make archcheck` OK.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/retrieval/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.0** — security/IDOR solid (0 critical). 3 important: conversation-store shared-pointer race; filtered ANN may bypass HNSW / under-return below TopK; AC-079 p95 not asserted on real path. → fix.
+- **Review 2/3 — 8.0** — race + ANN recall resolved (per-session keyed lock + copy-on-load; explicit project predicate + iterative_scan SAVEPOINT). 1 important: AC-079 named test exercised a brute-force fake ("aspirational green"). → fix.
+- **Review 3/3 — 9.0** — resolved, crit 0, imp 0. AC-079 named test is now the real-HNSW integration gate (5k default / 100k load-lane); plumbing proxy renamed; EXT-003 transient outage → 503.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-037/038/069/070 unit tests green; AC-079 (p95≤1s) named test is the integration HNSW gate (DSN-gated; 100k via CODEATLAS_ANN_CORPUS).
+- **Deferred minors (follow-up):** run the 100k p95 in a nightly/perf lane; give retrieval its own NFR-003 budget (not cfg.DB.QueryTimeout); route reservedConversationTokens through the injected TokenCounter; add a generic-error→500 handler test.
+- **ADR-0007 shared_db:** CTX-003 reads ingestion_chunks/members/snapshots via SQL only — no internal/ingestion import (archcheck clean).

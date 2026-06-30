@@ -79,6 +79,26 @@ func TestResolveFollowUp(t *testing.T) {
 			t.Errorf("resolved text %q not scoped to payments", r.Text)
 		}
 	})
+	t.Run("deictic determiner before a noun is self-contained", func(t *testing.T) {
+		// Regression: "this project" is a determiner+noun, not an anaphoric
+		// reference, so even WITH a prior turn it must NOT be treated as a follow-up
+		// and the prior topic must NOT be prepended.
+		conv := NewConversation("s", "p", 5)
+		conv.AddTurn(Turn{Question: "Explain the payments module", Topic: "Explain the payments module"})
+		r := resolveFollowUp("How does this project handle auth?", conv)
+		if r.NeedsClarification {
+			t.Error("self-contained question should not need clarification")
+		}
+		if r.Topic != "How does this project handle auth?" {
+			t.Errorf("self-contained question should be its own topic, got %q", r.Topic)
+		}
+		if r.Text != "How does this project handle auth?" {
+			t.Errorf("prior topic must not be prepended, got %q", r.Text)
+		}
+		if contains(r.Text, "payments") {
+			t.Errorf("must not over-prepend prior topic: %q", r.Text)
+		}
+	})
 	t.Run("deictic without prior turn needs clarification", func(t *testing.T) {
 		conv := NewConversation("s", "p", 5)
 		r := resolveFollowUp("What are the risks there?", conv)

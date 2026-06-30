@@ -5,11 +5,24 @@ import (
 	"strings"
 )
 
-// deicticRe matches standalone deictic / anaphoric references whose referent
-// lives in the prior conversation rather than the question itself ("there", "it",
-// "that", "this", "those", "them", "they"). A follow-up containing one of these
-// without naming its own subject relies on conversation context (FR-023).
-var deicticRe = regexp.MustCompile(`(?i)\b(there|it|its|that|this|those|these|them|they|their)\b`)
+// anaphoricPronounRe matches intrinsically anaphoric pronouns ("it", "them",
+// "they"): they carry no referent of their own, so their meaning always lives in
+// the prior turn. Their mere presence makes a question a follow-up (FR-023).
+var anaphoricPronounRe = regexp.MustCompile(`(?i)\b(it|them|they)\b`)
+
+// danglingDeicticRe matches a determiner-style deictic ("this", "that", "these",
+// "those", "its", "their", "there") only when it DANGLES at the end of the question
+// — i.e. no noun follows to give it an in-sentence referent. This avoids the
+// false-positive where the word is a self-contained determiner: "How does this
+// project handle auth?" determines "project" and is NOT a follow-up, whereas
+// "What are the risks there?" dangles and refers back to the prior turn.
+var danglingDeicticRe = regexp.MustCompile(`(?i)\b(this|that|these|those|its|their|there)\b\W*$`)
+
+// referencesPriorContext reports whether question relies on conversation context
+// rather than naming its own subject (FR-023).
+func referencesPriorContext(question string) bool {
+	return anaphoricPronounRe.MatchString(question) || danglingDeicticRe.MatchString(question)
+}
 
 // resolvedQuery is the outcome of grounding a question against a conversation.
 type resolvedQuery struct {
@@ -36,7 +49,7 @@ type resolvedQuery struct {
 //   - Otherwise the question stands alone and becomes its own topic.
 func resolveFollowUp(question string, conv *Conversation) resolvedQuery {
 	q := strings.TrimSpace(question)
-	refsPrior := deicticRe.MatchString(q)
+	refsPrior := referencesPriorContext(q)
 
 	if !refsPrior {
 		// Self-contained question: it is its own topic.

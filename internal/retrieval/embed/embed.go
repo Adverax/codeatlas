@@ -37,6 +37,23 @@ type Client interface {
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 }
 
+// UnavailableError is returned by the REST client when the embedding provider
+// responds with a 5xx HTTP status, indicating a transient upstream condition
+// rather than a programming error. Callers (e.g. the HTTP handler) should map
+// this to 503 Service Unavailable so clients know the error is transient and
+// retryable, rather than treating it as a 500 server bug.
+type UnavailableError struct {
+	// Status is the HTTP status code returned by the embedding provider.
+	Status int
+	// Body is the truncated response body for diagnostics. Never forwarded to
+	// clients verbatim; logged at the infrastructure layer.
+	Body string
+}
+
+func (e *UnavailableError) Error() string {
+	return fmt.Sprintf("embed: provider unavailable (status %d): %s", e.Status, strings.TrimSpace(e.Body))
+}
+
 // RESTClient is the EXT-003 adapter over an OpenAI-compatible embeddings HTTP API:
 // POST {model, input:[text]} -> {data:[{embedding:[...]}]}. It is a thin,
 // single-text client with a bounded round-trip timeout (resilience §3).
@@ -128,6 +145,11 @@ func (c *RESTClient) EmbedQuery(ctx context.Context, text string) ([]float32, er
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
+		// 5xx responses indicate a transient upstream condition (EXT-003): surface a
+		// typed error so the HTTP handler can map to 503 rather than 500.
+		if resp.StatusCode >= 500 {
+			return nil, &UnavailableError{Status: resp.StatusCode, Body: string(respBody)}
+		}
 		return nil, fmt.Errorf("embed: provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 

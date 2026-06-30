@@ -4,32 +4,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
+	"github.com/adverax/codeatlas/internal/retrieval/embed"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 	"github.com/adverax/codeatlas/internal/retrieval/search"
 )
 
-// stubRetriever returns a fixed hit list for any request.
-type stubRetriever struct{ hits []search.ChunkHit }
+// stubRetriever returns a fixed hit list (and optional error) for any request.
+type stubRetriever struct {
+	hits []search.ChunkHit
+	err  error
+}
 
 func (s stubRetriever) Retrieve(_ context.Context, _ search.Request) ([]search.ChunkHit, error) {
-	return s.hits, nil
+	return s.hits, s.err
 }
 
 func newHandler(t *testing.T) http.Handler {
 	t.Helper()
+	return newHandlerWith(t, stubRetriever{hits: []search.ChunkHit{{
+		ChunkID: "c1", FilePath: "internal/auth/auth.go", StartLine: 1, EndLine: 20,
+		SymbolName: "Authenticate", SnapshotID: "snap-1", CommitHash: "deadbeef",
+		Content: "package auth", Score: 0.91,
+	}}})
+}
+
+func newHandlerWith(t *testing.T, ret query.Retriever) http.Handler {
+	t.Helper()
 	svc, err := query.NewService(
 		query.NewMemoryStore(10),
-		stubRetriever{hits: []search.ChunkHit{{
-			ChunkID: "c1", FilePath: "internal/auth/auth.go", StartLine: 1, EndLine: 20,
-			SymbolName: "Authenticate", SnapshotID: "snap-1", CommitHash: "deadbeef",
-			Content: "package auth", Score: 0.91,
-		}}},
+		ret,
 		assembly.New(assembly.Options{MaxTokens: 4000, MaxChunks: 50}),
 		nil, nil, query.Options{TopK: 10},
 	)
@@ -109,6 +119,62 @@ func TestSubmitQuestion_BadRequest(t *testing.T) {
 	rec := do(t, h, viewer("proj-1"), "proj-1", map[string]string{"session_id": "s"})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d want 400", rec.Code)
+	}
+}
+
+// TestSubmitQuestion_WhitespaceQuestion covers a whitespace-only question: it must
+// be a 400 invalid_request, not surface as a 500 from the service layer.
+func TestSubmitQuestion_WhitespaceQuestion(t *testing.T) {
+	h := newHandler(t)
+	rec := do(t, h, viewer("proj-1"), "proj-1", map[string]string{"question": "   \t\n  "})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Code != "invalid_request" {
+		t.Errorf("code=%q want invalid_request", resp.Code)
+	}
+}
+
+// TestSubmitQuestion_Timeout covers the NFR-003 timeout mapping: a retrieval that
+// fails with context.DeadlineExceeded must surface as 503 retrieval_timeout, not 500.
+func TestSubmitQuestion_Timeout(t *testing.T) {
+	h := newHandlerWith(t, stubRetriever{err: context.DeadlineExceeded})
+	rec := do(t, h, viewer("proj-1"), "proj-1", map[string]string{"question": "explain auth"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d want 503; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Code != "retrieval_timeout" {
+		t.Errorf("code=%q want retrieval_timeout", resp.Code)
+	}
+}
+
+// TestSubmitQuestion_EmbedUnavailable covers EXT-003: a transient 5xx from the
+// embedding provider must surface as 503 upstream_unavailable, not 500
+// retrieval_failed, so callers can distinguish a retryable upstream outage from
+// a server programming error.
+func TestSubmitQuestion_EmbedUnavailable(t *testing.T) {
+	// Simulate the error as it arrives at the retriever boundary: the embed
+	// UnavailableError wrapped in a retrieval context (matching the real Engine path).
+	transientErr := fmt.Errorf("search: embed query: %w", &embed.UnavailableError{Status: 503, Body: "service unavailable"})
+	h := newHandlerWith(t, stubRetriever{err: transientErr})
+	rec := do(t, h, viewer("proj-1"), "proj-1", map[string]string{"question": "explain auth"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d want 503; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Code != "upstream_unavailable" {
+		t.Errorf("code=%q want upstream_unavailable", resp.Code)
 	}
 }
 

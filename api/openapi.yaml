@@ -213,6 +213,17 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '503':
+          description: >
+            Transient upstream condition — one of:
+            (a) retrieval_timeout: the NFR-003 latency budget elapsed (or the client
+            deadline fired) before the vector search completed; or
+            (b) upstream_unavailable: the embedding provider (EXT-003) returned a 5xx
+            response, indicating a transient outage.
+            Both cases are retryable by the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
 components:
   securitySchemes:

@@ -130,12 +130,16 @@ func TestEngine_RequiresProject(t *testing.T) {
 	}
 }
 
-// TestBenchRetrieval_p95LatencyWithin1s covers AC-079 (NFR-003 baseline) WITHOUT
-// infrastructure: it seeds a 100 000-vector in-memory store, runs a sample of
+// TestRetrieval_PipelineLatencyOverhead is a non-DB plumbing-latency proxy: it
+// seeds a 100 000-vector IN-MEMORY brute-force store, runs a sample of
 // representative queries through the full engine path (embed + ANN), and asserts
-// the p95 latency is within the 1 s budget. A faithful pgvector/HNSW measurement
-// over 100 000 chunks is the integration-tagged TestPgVectorANN_* counterpart.
-func TestBenchRetrieval_p95LatencyWithin1s(t *testing.T) {
+// the p95 latency is within the 1 s budget. This measures the engine's own
+// goroutine and serialisation overhead, NOT the pgvector/HNSW path.
+//
+// The real NFR-003/AC-079 p95-over-HNSW gate is the integration test below
+// (TestBenchRetrieval_p95LatencyWithin1s, build tag "integration"), which runs
+// against a real pgvector instance and is the authoritative AC-079 assertion.
+func TestRetrieval_PipelineLatencyOverhead(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping latency baseline in -short mode")
 	}

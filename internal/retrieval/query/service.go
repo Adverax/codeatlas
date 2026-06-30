@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,6 +99,48 @@ type Service struct {
 	obs       Observer
 	gen       Generator
 	opts      Options
+	// sessions serializes the load->mutate->save cycle per (project, session) so
+	// two concurrent questions on the SAME session cannot lose a turn. Different
+	// sessions still run fully in parallel.
+	sessions *sessionLocks
+}
+
+// sessionLocks is a keyed mutex: one lock per active (project, session) key, with
+// refcounted cleanup so the map cannot grow without bound.
+type sessionLocks struct {
+	mu    sync.Mutex
+	locks map[string]*refLock
+}
+
+type refLock struct {
+	mu  sync.Mutex
+	ref int
+}
+
+func newSessionLocks() *sessionLocks { return &sessionLocks{locks: make(map[string]*refLock)} }
+
+// acquire locks the per-key mutex and returns a release function. The keyed entry
+// is created on demand and removed once no goroutine holds or waits on it.
+func (s *sessionLocks) acquire(key string) func() {
+	s.mu.Lock()
+	l := s.locks[key]
+	if l == nil {
+		l = &refLock{}
+		s.locks[key] = l
+	}
+	l.ref++
+	s.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.mu.Lock()
+		l.ref--
+		if l.ref == 0 {
+			delete(s.locks, key)
+		}
+		s.mu.Unlock()
+	}
 }
 
 // NewService builds the Query & Conversation Service. convs, retriever and
@@ -123,6 +166,7 @@ func NewService(convs Store, retriever Retriever, assembler *assembly.Assembler,
 		obs:       obs,
 		gen:       gen,
 		opts:      opts.normalized(),
+		sessions:  newSessionLocks(),
 	}, nil
 }
 
@@ -176,6 +220,11 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 	}
 	questionID := uuid.NewString()
 	s.obs.QuestionSubmitted(ctx, in.ProjectID, questionID)
+
+	// Serialize the load->mutate->save cycle for this session so concurrent
+	// questions on the same (project, session) cannot race or drop a turn.
+	release := s.sessions.acquire(convKey(sessionID, in.ProjectID))
+	defer release()
 
 	conv, _, err := s.convs.Load(ctx, sessionID, in.ProjectID)
 	if err != nil {

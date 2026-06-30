@@ -7,11 +7,15 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
+	"github.com/adverax/codeatlas/internal/retrieval/embed"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 )
 
@@ -77,6 +81,10 @@ func (h *handlers) submitQuestion(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	// Trim and validate here so an empty/whitespace-only question is a client error
+	// (400 invalid_request) rather than surfacing as an unexpected 500 from the
+	// service layer.
+	req.Question = strings.TrimSpace(req.Question)
 	if req.Question == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "question is required")
 		return
@@ -89,6 +97,20 @@ func (h *handlers) submitQuestion(w http.ResponseWriter, r *http.Request) {
 		SnapshotID: req.SnapshotID,
 	})
 	if err != nil {
+		// A retrieval timeout (NFR-003 budget / client deadline) is a transient
+		// upstream condition, not a server bug: surface 503 so the caller can retry.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeError(w, http.StatusServiceUnavailable, "retrieval_timeout", "retrieval timed out; please retry")
+			return
+		}
+		// An embedding-provider 5xx (EXT-003 transient outage) is also a transient
+		// upstream condition: surface 503 upstream_unavailable so callers can
+		// distinguish it from a server programming error (500 retrieval_failed).
+		var unavail *embed.UnavailableError
+		if errors.As(err, &unavail) {
+			writeError(w, http.StatusServiceUnavailable, "upstream_unavailable", "embedding provider temporarily unavailable; please retry")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "retrieval_failed", "retrieval failed")
 		return
 	}

@@ -1,0 +1,116 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "card/006-vector-retrieval (CARD-006 cycle 2)"
+overall_score: 8.0
+risk_level: medium
+review_lane: deep
+reviewer: forge:review
+coverage:
+  read:
+    - internal/retrieval/query/
+    - internal/retrieval/search/
+    - internal/retrieval/assembly/assembly.go
+    - internal/retrieval/embed/embed.go
+    - internal/retrieval/httpapi/handlers.go
+    - app/server/server.go
+    - api/openapi.yaml
+  not_reached:
+    - internal/platform/auth (trusted via passing tests)
+  confidence: high
+metrics:
+  diff: { files: 18, added: 2501, removed: 1 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+root_causes:
+  - id: RC-1
+    title: "AC-079 100k-HNSW p95 only proven in a manual load lane, not by a default/CI test"
+    finding_ids: [F-001]
+findings:
+  - id: F-001
+    severity: medium
+    category: tech-debt
+    type: gap
+    file: internal/retrieval/search/engine_test.go
+    line: 138
+    title: "AC-079 (p95<=1s over 100k via HNSW) not gated by any default test"
+    description: |
+      The AC-079-named unit test TestBenchRetrieval_p95LatencyWithin1s seeds a 100k
+      in-memory BRUTE-FORCE fake store (dim 96) and measures plumbing latency, not the
+      pgvector/HNSW path. The real-HNSW p95 integration test defaults to 2000 chunks and
+      runs only when CODEATLAS_DB_DSN is set; the 100k baseline requires a manual
+      CODEATLAS_ANN_CORPUS=100000. AC-079's "Then p95<=1000ms over 100000 chunks" is
+      therefore not asserted automatically.
+    suggestion: |
+      Wire the integration p95 test (real pgvector) into the CI integration lane and, in a
+      scheduled perf job, run CODEATLAS_ANN_CORPUS=100000 so AC-079 has a recurring gate.
+      Rename/clarify the brute-force unit test so it does not read as the AC-079 gate.
+    confidence: high
+    source: model
+    root_cause: RC-1
+    status: open
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/service.go
+    line: 226
+    title: "Per-session lock held across retrieval+assembly I/O"
+    description: |
+      The keyed session lock wraps the full load->retrieve->assemble->save cycle, so two
+      concurrent questions on the SAME session serialize across the (up to 1s) ANN call.
+      Correct (prevents lost update) but widens the critical section beyond the RMW.
+    suggestion: |
+      Acceptable for per-user conversational sessions. If same-session concurrency matters,
+      retrieve outside the lock and re-load under the lock before save.
+    confidence: high
+    source: static
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/httpapi/handlers.go
+    line: 105
+    title: "Upstream embed-provider outage (non-deadline) maps to 500, not 503"
+    description: |
+      Only context.DeadlineExceeded/Canceled map to 503. A genuine EXT-003 provider 5xx or
+      connection failure surfaces as 500 retrieval_failed, classifying a transient upstream
+      condition as a server bug.
+    suggestion: |
+      Introduce a typed transient/upstream error from the embed/search layer and map it to 503.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/query/followup.go
+    line: 19
+    title: "Possessive deictic its/their + noun no longer grounds a follow-up"
+    description: |
+      danglingDeicticRe only fires when the determiner dangles at end-of-question, so
+      "What are its dependencies?" is treated as self-contained. AC-069's canonical case
+      ("there") still passes; this is a recall narrowing for possessive anaphora only.
+    suggestion: |
+      Optionally treat possessive its/their followed by a noun as anaphoric when a prior
+      turn exists. Keep an eye on false positives.
+    confidence: medium
+    source: static
+    status: open
+  - id: F-005
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 79
+    title: "Per-query transaction adds several round-trips per search"
+    description: |
+      Each search now does BEGIN/SAVEPOINT/SET LOCAL/RELEASE/query/ROLLBACK. Correct, but
+      a pool-level SET hnsw.iterative_scan on connect would avoid the per-query tx overhead.
+    suggestion: |
+      Consider setting the GUC via pgxpool AfterConnect once per connection.
+    confidence: medium
+    source: static
+    status: open

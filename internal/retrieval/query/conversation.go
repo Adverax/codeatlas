@@ -73,6 +73,16 @@ func (c *Conversation) LastTurn() (Turn, bool) {
 	return c.turns[len(c.turns)-1], true
 }
 
+// clone returns a deep copy of the conversation. Turn is a value type (only
+// strings + time), so copying the turns slice fully detaches the copy from the
+// original — callers can mutate the copy without racing the stored value.
+func (c *Conversation) clone() *Conversation {
+	cp := *c
+	cp.turns = make([]Turn, len(c.turns))
+	copy(cp.turns, c.turns)
+	return &cp
+}
+
 // AddTurn appends a turn and enforces the sliding-window invariant: at most
 // maxTurns are retained, evicting the oldest.
 func (c *Conversation) AddTurn(t Turn) {
@@ -116,20 +126,27 @@ func NewMemoryStore(maxTurns int) *MemoryStore {
 
 func convKey(sessionID, projectID string) string { return projectID + "\x00" + sessionID }
 
-// Load returns the stored conversation or a fresh one when none exists.
+// Load returns a deep COPY of the stored conversation (or a fresh one when none
+// exists). Returning a copy — never the stored pointer — means a caller that
+// mutates the result (AddTurn) cannot race a concurrent Load/Save of the same
+// session: the read-modify-write operates on its own snapshot, and Save atomically
+// replaces the stored value under the store lock.
 func (m *MemoryStore) Load(_ context.Context, sessionID, projectID string) (*Conversation, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, ok := m.byKey[convKey(sessionID, projectID)]; ok {
-		return c, true, nil
+		return c.clone(), true, nil
 	}
 	return NewConversation(sessionID, projectID, m.maxTurns), false, nil
 }
 
-// Save stores the conversation under its (project, session) key.
+// Save atomically replaces the stored conversation under its (project, session)
+// key with a private copy, so a later caller mutation of conv cannot reach into
+// the store. Serialization of the load->mutate->save cycle per session is the
+// caller's responsibility (the Query service holds a per-session lock).
 func (m *MemoryStore) Save(_ context.Context, conv *Conversation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.byKey[convKey(conv.sessionID, conv.projectID)] = conv
+	m.byKey[convKey(conv.sessionID, conv.projectID)] = conv.clone()
 	return nil
 }
