@@ -5,6 +5,8 @@ package search_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -154,11 +156,18 @@ func TestRetrieval_IdentifierTokenisation(t *testing.T) {
 	}
 }
 
-// TestHybridSearch_UsesBothIndexes runs EXPLAIN to verify the hybrid query's two
-// branches use the two index types (NFR-003 single-round-trip rationale, ADR-0013):
-// the HNSW index serves the vector ORDER BY and the GIN index serves the FTS match.
-// enable_seqscan is disabled so the planner reveals the index it WOULD use even at
-// the small seeded scale (where a seq scan is otherwise cheaper).
+// TestHybridSearch_UsesBothIndexes runs EXPLAIN on the ACTUAL production hybrid CTE
+// (search.HybridSQLForTest) to verify both index types appear in ONE plan (NFR-003
+// single-round-trip rationale, ADR-0013): the HNSW index serves the vec branch's
+// inner ORDER BY embedding distance LIMIT, and the GIN index serves the kw branch's
+// content_tsv @@ match. Planning the real query (not a hand-written stand-in) is what
+// guards against the windowed-ROW_NUMBER regression — if the vec branch's window were
+// evaluated over all project rows the HNSW index would drop out of the plan.
+//
+// enable_seqscan/enable_sort are disabled so the planner reveals the indexes it WOULD
+// use even at the small seeded scale (where a seq scan / in-memory sort is otherwise
+// cheaper). The vec branch's inner ORDER BY distance LIMIT remains index-servable
+// (HNSW returns rows pre-ordered; the id tie-break is an incremental sort on top).
 func TestHybridSearch_UsesBothIndexes(t *testing.T) {
 	pool, ctx := connectDB(t)
 	contents := make([]string, 0, 200)
@@ -169,42 +178,31 @@ func TestHybridSearch_UsesBothIndexes(t *testing.T) {
 	emb := embed.NewHashClient()
 	qvec, _ := emb.EmbedQuery(ctx, "ledger_entries")
 
-	_ = projectID
-
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// At the seeded scale a selective btree (project_id) or a sort is cheaper than
-	// the GIN/HNSW indexes, so the planner would not naturally pick them. Each probe
-	// therefore isolates a SINGLE index's predicate (no project_id btree to compete)
-	// and disables the fallback plans (seq scan; for the ORDER BY, also sort) so the
-	// only remaining plan is the index under test. This verifies the index CAN serve
-	// the hybrid query's two branches, which is the point of the AC.
+	// At the seeded scale a seq scan / in-memory sort is cheaper than the GIN/HNSW
+	// indexes, so disable those fallbacks to reveal the index plans the query CAN use.
 	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
 		t.Fatalf("disable seqscan: %v", err)
 	}
-
-	// GIN/FTS branch: only predicate is the @@ match, whose sole index is the GIN.
-	ginPlan := explain(t, ctx, tx,
-		`SELECT id FROM ingestion_chunks WHERE content_tsv @@ websearch_to_tsquery('english', $1)`,
-		"ledger_entries")
-	if !strings.Contains(ginPlan, "idx_ingestion_chunks_content_tsv") {
-		t.Errorf("FTS branch did not use the GIN index; plan:\n%s", ginPlan)
-	}
-
-	// HNSW/vector branch: ORDER BY embedding distance + LIMIT. Disabling sort (and
-	// seq scan) leaves the HNSW index, which returns rows pre-ordered, as the only
-	// viable plan.
 	if _, err := tx.Exec(ctx, "SET LOCAL enable_sort = off"); err != nil {
 		t.Fatalf("disable sort: %v", err)
 	}
-	hnswPlan := explain(t, ctx, tx,
-		`SELECT id FROM ingestion_chunks ORDER BY embedding <=> $1::vector LIMIT 20`,
-		encodeVector(qvec))
-	if !strings.Contains(hnswPlan, "idx_ingestion_chunks_embedding_hnsw") {
-		t.Errorf("vector branch did not use the HNSW index; plan:\n%s", hnswPlan)
+
+	// EXPLAIN the real hybrid query. Params mirror SearchByVector's hybrid call:
+	// $1 project, $2 snapshot ('' = active), $3 query vector, $4 topK, $5 query text,
+	// $6 vector weight, $7 rrf_k, $8 per-side candidate limit.
+	plan := explain(t, ctx, tx, search.HybridSQLForTest,
+		projectID, "", encodeVector(qvec), 20, "ledger_entries", 0.6, 60, 80)
+
+	if !strings.Contains(plan, "idx_ingestion_chunks_embedding_hnsw") {
+		t.Errorf("hybrid vec branch did not use the HNSW index; plan:\n%s", plan)
+	}
+	if !strings.Contains(plan, "idx_ingestion_chunks_content_tsv") {
+		t.Errorf("hybrid kw branch did not use the GIN index; plan:\n%s", plan)
 	}
 }
 
@@ -232,11 +230,19 @@ func explain(t *testing.T, ctx context.Context, tx pgx.Tx, q string, args ...any
 }
 
 // TestHybridRetrieval_p95LatencyWithin1s asserts the NFR-003 budget for the HYBRID
-// path (AC-079): p95 ≤ 1s over the seeded corpus, scaling via CODEATLAS_ANN_CORPUS
-// in a load lane. It complements the vector-only p95 gate in the pgvector suite.
+// path (AC-079): p95 ≤ 1s over the seeded corpus. It complements the vector-only p95
+// gate in the pgvector suite.
+//
+// Lane disposition (mirrors TestBenchRetrieval_p95LatencyWithin1s):
+//   - DEFAULT (CI integration lane): runs at 5000 chunks (override via
+//     CODEATLAS_ANN_CORPUS). Proves the hybrid HNSW+GIN path and the p95<=1s
+//     assertion at an achievable scale on every integration run.
+//   - LOAD lane: set CODEATLAS_ANN_CORPUS=100000 in a perf/load environment to
+//     exercise the full NFR-003/AC-079 100k baseline. The 100k figure is
+//     intentionally NOT hardcoded in CI; the load lane drives it via the env var.
 func TestHybridRetrieval_p95LatencyWithin1s(t *testing.T) {
 	pool, ctx := connectDB(t)
-	corpus := 5000
+	corpus := annCorpusSize()
 	contents := make([]string, corpus)
 	for i := range contents {
 		contents[i] = fmt.Sprintf("chunk number %d about subsystem %d handling ledger_entries", i, i%37)
@@ -268,6 +274,22 @@ func TestHybridRetrieval_p95LatencyWithin1s(t *testing.T) {
 	} else {
 		t.Logf("hybrid p95 latency over %d chunks: %s", corpus, p95)
 	}
+}
+
+// annCorpusSize returns the corpus size for the ANN/hybrid load tests. It reads
+// CODEATLAS_ANN_CORPUS (the load lane sets 100000) and falls back to a CI-runnable
+// 5000 when the env var is unset or invalid.
+func annCorpusSize() int {
+	const def = 5000
+	v := os.Getenv("CODEATLAS_ANN_CORPUS")
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
 }
 
 func sortDurations(d []time.Duration) {

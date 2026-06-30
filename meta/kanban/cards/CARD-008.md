@@ -131,3 +131,16 @@ measured p95 ≈ 19 ms over 5000 chunks).
 **Gates:** `go build ./...` (+ `-tags=integration`), `go vet ./...`, `go test ./...`
 (`-race` on search), `make archcheck` all green; full integration suite green
 against pgvector/pgvector:pg16.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/retrieval/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.8** — high-risk items correct (vector-distance→similarity normalization, immutable to_tsvector generated column, parameterized, backward-compat). 2 important: linear-blend scale mismatch (cosine vs ts_rank buries identifier matches); content_tsv hard dependency (no fallback if migration 0007 unapplied). → fix.
+- **Review 2/3 — 7.5** — both resolved (RRF rank-fusion; cached FTS capability fallback). 2 new important: windowed ROW_NUMBER may defeat HNSW; AC-079 p95 hardcoded at 5000 not env-driven. → fix (+ corrected the inner-vec tie-break that would have re-defeated HNSW).
+- **Review 3/3 — 9.0** — resolved, crit 0, imp 0. Inner subquery does index-served ORDER BY..LIMIT (HNSW for vec — pure distance, no secondary key — GIN for kw), ROW_NUMBER outer; EXPLAIN test asserts both real index names; env-driven corpus.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-030/031/032 + identifier tokenisation/weighting + p95 named tests green (TestCombineScores_Weighting anchors the FR-011 weighting AC via RRF). AC-033 (empty-question→400) is CARD-007's httpapi layer.
+- **Scoring note:** ADR-0013 is formula-agnostic; the linear blend was replaced with Reciprocal Rank Fusion (scale-independent identifier recall) — approved in review cycle 1.
+- **Deferred minors (follow-up):** add s.id tie-break to the active-snapshot CTE; probe outside the lock (singleflight); update a stale test comment; run the load lane with CODEATLAS_ANN_CORPUS=100000 pre-release.

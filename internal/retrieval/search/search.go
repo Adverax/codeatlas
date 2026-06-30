@@ -2,9 +2,13 @@
 // HYBRID retrieval (ADR-0013, postgres_native_hybrid): it embeds the question and,
 // in a SINGLE SQL round-trip, runs BOTH a pgvector ANN query (HNSW, cosine) and a
 // PostgreSQL full-text (FTS/GIN) keyword match over the project's active-snapshot
-// chunks, then combines them with a configurable weighted score
+// chunks, then fuses them with Reciprocal Rank Fusion (RRF) over over-fetched
+// candidates:
 //
-//	final_score = α·vector_score + (1−α)·keyword_score   (default α = 0.6)
+//	score = α/(k + vector_rank) + (1−α)/(k + keyword_rank)   (default α = 0.6, k = 60)
+//
+// RRF is rank-based, so it is immune to the scale mismatch between cosine similarity
+// (~0.5–0.95) and ts_rank (~0.05–0.3) that a raw-score linear blend suffers.
 //
 // For exact-identifier queries (a single function/type/table/error-code token such
 // as `ledger_entries`, `PaymentWebhookHandler`, `RECONCILIATION_FAILED`) the
@@ -53,17 +57,17 @@ type ChunkHit struct {
 	// CommitHash is the snapshot's commit (citation provenance).
 	CommitHash string
 	// Score is the final relevance score. In the vector-only path it is the cosine
-	// similarity in [-1,1]; in the hybrid path it is the combined weighted score
-	// (α·VectorScore + (1−α)·KeywordScore), normalised to [0,1]. Higher is better;
-	// hits are always returned in descending Score order.
+	// similarity in [-1,1]; in the hybrid path it is the RRF fused score
+	// (VectorScore + KeywordScore). Higher is better; hits are always returned in
+	// descending Score order.
 	Score float64
-	// VectorScore is the cosine-similarity component, clamped to [0,1] in the hybrid
-	// path (0 when the chunk was found only by the keyword side). Exposed so callers
-	// can see which signal contributed (observability / AC-031).
+	// VectorScore is the vector side's RRF contribution α/(k+vector_rank) in the
+	// hybrid path (0 when the chunk was found only by the keyword side). Exposed so
+	// callers can see which signal contributed (observability / AC-031).
 	VectorScore float64
-	// KeywordScore is the FTS (ts_rank) component, normalised to [0,1) (0 when the
-	// chunk was found only by the vector side). A KeywordScore > 0 proves the
-	// keyword side contributed the match (FR-011, AC-031).
+	// KeywordScore is the keyword side's RRF contribution (1−α)/(k+keyword_rank) in
+	// the hybrid path (0 when the chunk was found only by the vector side). A
+	// KeywordScore > 0 proves the keyword side contributed the match (FR-011, AC-031).
 	KeywordScore float64
 }
 
@@ -86,6 +90,13 @@ type VectorQuery struct {
 	// VectorWeight is α in the hybrid formula: the weight on the vector component,
 	// in [0,1]; the keyword component gets (1−α). Ignored on the vector-only path.
 	VectorWeight float64
+	// RRFK is the Reciprocal Rank Fusion constant in 1/(RRFK+rank); 0 selects the
+	// default (defaultRRFK). Ignored on the vector-only path.
+	RRFK int
+	// CandidateMultiplier over-fetches TopK·multiplier candidates per side before
+	// fusion so a chunk just outside TopK on one signal still competes; 0 selects the
+	// default (defaultCandidateMultiplier). Ignored on the vector-only path.
+	CandidateMultiplier int
 	// TopK bounds the number of nearest neighbours returned.
 	TopK int
 }
@@ -116,6 +127,12 @@ type HybridConfig struct {
 	// a strong keyword match dominate (FR-011, AC-032). Defaults to 0.3 ⇒ keyword
 	// weight 0.7.
 	IdentifierVectorWeight float64
+	// RRFK is the Reciprocal Rank Fusion constant in 1/(RRFK+rank); a larger value
+	// flattens the rank weighting. Defaults to defaultRRFK (60).
+	RRFK int
+	// CandidateMultiplier over-fetches TopK·multiplier candidates per retrieval side
+	// before fusion. Defaults to defaultCandidateMultiplier (4).
+	CandidateMultiplier int
 }
 
 func (h HybridConfig) normalized() HybridConfig {
@@ -124,6 +141,12 @@ func (h HybridConfig) normalized() HybridConfig {
 	}
 	if h.IdentifierVectorWeight <= 0 || h.IdentifierVectorWeight > 1 {
 		h.IdentifierVectorWeight = 0.3
+	}
+	if h.RRFK <= 0 {
+		h.RRFK = defaultRRFK
+	}
+	if h.CandidateMultiplier <= 0 {
+		h.CandidateMultiplier = defaultCandidateMultiplier
 	}
 	return h
 }
@@ -160,19 +183,31 @@ func (o Options) normalized() Options {
 	return o
 }
 
-// combineScores applies the FR-011/ADR-0013 weighted hybrid formula. vectorScore
-// and keywordScore are each expected in [0,1]; vectorWeight (α) is clamped to
-// [0,1]. The result is α·vector + (1−α)·keyword, i.e. a convex combination that
-// stays in [0,1]. It is the single source of truth for the combination, shared by
-// the SQL adapter (mirrored in pgvector.go) and tests.
-func combineScores(vectorScore, keywordScore, vectorWeight float64) float64 {
-	if vectorWeight < 0 {
-		vectorWeight = 0
+// defaultRRFK is the standard Reciprocal Rank Fusion constant (Cormack et al.): it
+// damps the contribution of low ranks so no single side dominates. 60 is the widely
+// used default.
+const defaultRRFK = 60
+
+// defaultCandidateMultiplier over-fetches TopK·multiplier candidates per retrieval
+// side before fusion so a chunk just outside TopK on one signal but strong combined
+// still competes (RRF over over-fetched candidates).
+const defaultCandidateMultiplier = 4
+
+// rrfContribution returns one retrieval side's Reciprocal Rank Fusion contribution
+// for a chunk: weight/(rrfK+rank) for a 1-based rank, or 0 when that side did not
+// rank the chunk (rank <= 0). RRF is RANK-based, so it is immune to the scale
+// mismatch between cosine similarity (~0.5–0.95) and ts_rank (~0.05–0.3) that a
+// raw-score linear blend suffers (FR-011, AC-031/AC-032). It is the single source of
+// truth for the fusion math, mirrored by the SQL adapter (hybridSQL in pgvector.go)
+// and exercised by tests.
+func rrfContribution(weight float64, rank, rrfK int) float64 {
+	if rank <= 0 {
+		return 0
 	}
-	if vectorWeight > 1 {
-		vectorWeight = 1
+	if rrfK <= 0 {
+		rrfK = defaultRRFK
 	}
-	return vectorWeight*vectorScore + (1-vectorWeight)*keywordScore
+	return weight / float64(rrfK+rank)
 }
 
 // identifierPattern matches a single programming-language identifier token:
@@ -253,12 +288,14 @@ func (e *Engine) Retrieve(ctx context.Context, req Request) ([]ChunkHit, error) 
 	// queries (AC-032). The store runs vector ANN + FTS in one round-trip and
 	// combines them with this weight (ADR-0013).
 	hits, err := e.store.SearchByVector(ctx, VectorQuery{
-		ProjectID:    req.ProjectID,
-		SnapshotID:   req.SnapshotID,
-		Vector:       vec,
-		QueryText:    req.QueryText,
-		VectorWeight: e.opts.Hybrid.vectorWeightFor(req.QueryText),
-		TopK:         topK,
+		ProjectID:           req.ProjectID,
+		SnapshotID:          req.SnapshotID,
+		Vector:              vec,
+		QueryText:           req.QueryText,
+		VectorWeight:        e.opts.Hybrid.vectorWeightFor(req.QueryText),
+		RRFK:                e.opts.Hybrid.RRFK,
+		CandidateMultiplier: e.opts.Hybrid.CandidateMultiplier,
+		TopK:                topK,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search: hybrid search: %w", err)

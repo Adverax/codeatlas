@@ -1,7 +1,11 @@
 package search
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -9,42 +13,155 @@ import (
 	"time"
 )
 
-// TestCombineScores_Weighting verifies the FR-011/ADR-0013 weighted combination:
-// it is a convex blend of the (normalised) vector and keyword scores, stays in
-// [0,1] for in-range inputs, and clamps an out-of-range α.
-func TestCombineScores_Weighting(t *testing.T) {
-	const eps = 1e-9
+// TestRRFContribution verifies the Reciprocal Rank Fusion math (the single source of
+// truth mirrored by hybridSQL): weight/(rrfK+rank) for a 1-based rank, 0 for an
+// absent side (rank<=0), monotonically decreasing in rank, and defaulting rrfK when
+// non-positive.
+func TestRRFContribution(t *testing.T) {
+	const eps = 1e-12
 	tests := []struct {
-		name           string
-		vScore, kScore float64
-		vWeight        float64
-		want           float64
+		name   string
+		weight float64
+		rank   int
+		rrfK   int
+		want   float64
 	}{
-		{"default_alpha_balances", 1.0, 0.0, 0.6, 0.6},
-		{"default_alpha_keyword_only", 0.0, 1.0, 0.6, 0.4},
-		{"identifier_alpha_favours_keyword", 0.1, 1.0, 0.3, 0.3*0.1 + 0.7*1.0},
-		{"both_present", 0.8, 0.5, 0.6, 0.6*0.8 + 0.4*0.5},
-		{"alpha_one_is_vector_only", 0.42, 0.99, 1.0, 0.42},
-		{"alpha_zero_is_keyword_only", 0.42, 0.99, 0.0, 0.99},
-		{"alpha_above_one_clamped", 0.5, 0.9, 1.5, 0.5},
-		{"alpha_below_zero_clamped", 0.5, 0.9, -0.2, 0.9},
+		{"vector_default_rank1", 0.6, 1, 60, 0.6 / 61},
+		{"keyword_default_rank1", 0.4, 1, 60, 0.4 / 61},
+		{"identifier_keyword_rank1", 0.7, 1, 60, 0.7 / 61},
+		{"deeper_rank_smaller", 0.6, 5, 60, 0.6 / 65},
+		{"absent_side_is_zero", 0.6, 0, 60, 0},
+		{"negative_rank_is_zero", 0.6, -3, 60, 0},
+		{"nonpositive_rrfk_defaults", 0.6, 1, 0, 0.6 / float64(defaultRRFK+1)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := combineScores(tc.vScore, tc.kScore, tc.vWeight)
+			got := rrfContribution(tc.weight, tc.rank, tc.rrfK)
 			if math.Abs(got-tc.want) > eps {
-				t.Fatalf("combineScores(%v,%v,%v) = %v; want %v", tc.vScore, tc.kScore, tc.vWeight, got, tc.want)
-			}
-			// Convexity: for in-range inputs the result never escapes [min,max] of the
-			// two component scores.
-			if tc.vWeight >= 0 && tc.vWeight <= 1 {
-				lo := math.Min(tc.vScore, tc.kScore)
-				hi := math.Max(tc.vScore, tc.kScore)
-				if got < lo-eps || got > hi+eps {
-					t.Fatalf("combined %v escaped component range [%v,%v]", got, lo, hi)
-				}
+				t.Fatalf("rrfContribution(%v,%d,%d) = %v; want %v", tc.weight, tc.rank, tc.rrfK, got, tc.want)
 			}
 		})
+	}
+
+	// Monotonicity: a better (lower) rank always contributes more.
+	if rrfContribution(0.6, 1, 60) <= rrfContribution(0.6, 2, 60) {
+		t.Fatalf("rank 1 must contribute more than rank 2")
+	}
+}
+
+// TestCombineScores_Weighting is the named AC test (FR-011 configurable hybrid
+// scoring weights). The hybrid scorer combines the vector and keyword sides with
+// a configurable weight α (vector) / 1-α (keyword); the combination is implemented
+// as Reciprocal Rank Fusion (the cycle-1-approved replacement for the raw linear
+// blend), so this asserts the WEIGHTING behaviour over rrfContribution: a higher
+// side weight yields a higher fused contribution at the same rank, and the two
+// sides sum per their weights.
+func TestCombineScores_Weighting(t *testing.T) {
+	const eps = 1e-12
+	// At equal rank, the side with the higher weight contributes more.
+	if rrfContribution(0.6, 1, defaultRRFK) <= rrfContribution(0.4, 1, defaultRRFK) {
+		t.Fatalf("vector weight 0.6 must out-contribute keyword weight 0.4 at equal rank")
+	}
+	// Identifier queries raise the keyword weight (0.7 > 0.3), so the keyword side
+	// dominates an equal-rank vector side.
+	if rrfContribution(0.7, 1, defaultRRFK) <= rrfContribution(0.3, 1, defaultRRFK) {
+		t.Fatalf("identifier keyword weight 0.7 must out-contribute vector weight 0.3 at equal rank")
+	}
+	// A chunk matching BOTH sides fuses the two weighted contributions; with α=0.6
+	// a rank-1/rank-1 chunk scores 0.6/(k+1) + 0.4/(k+1) = 1/(k+1).
+	both := rrfContribution(0.6, 1, defaultRRFK) + rrfContribution(0.4, 1, defaultRRFK)
+	if math.Abs(both-1.0/float64(defaultRRFK+1)) > eps {
+		t.Fatalf("two-sided fusion = %v; want %v", both, 1.0/float64(defaultRRFK+1))
+	}
+}
+
+// TestPgVectorStore_FTSAbsentFallsBackToVectorOnly is the migrate-after-deploy
+// degradation guard: when the content_tsv column is absent the store must NOT run
+// the hybrid path (which would reference content_tsv and error with SQLSTATE 42703),
+// and the probe result is cached so the warning is emitted only once.
+func TestPgVectorStore_FTSAbsentFallsBackToVectorOnly(t *testing.T) {
+	var probes int
+	s := &PgVectorStore{
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ftsProbe: func(context.Context) (bool, error) { probes++; return false, nil },
+	}
+
+	// Column absent → hasFTS is false even with a keyword query, so chooseHybrid
+	// selects the vector-only path (no content_tsv reference, no error).
+	if got := s.hasFTS(context.Background()); got {
+		t.Fatalf("hasFTS = true; want false when content_tsv is absent")
+	}
+	if chooseHybrid("reconcilePayments", s.hasFTS(context.Background())) {
+		t.Fatalf("chooseHybrid = true with FTS absent; must fall back to vector-only")
+	}
+
+	// Probe is cached after the first success: it runs exactly once across calls
+	// (one-time warning, no per-query probe storm).
+	_ = s.hasFTS(context.Background())
+	if probes != 1 {
+		t.Fatalf("ftsProbe ran %d times; want 1 (cached after first probe)", probes)
+	}
+
+	// Present → hybrid path is selected for a keyword query.
+	sp := &PgVectorStore{
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ftsProbe: func(context.Context) (bool, error) { return true, nil },
+	}
+	if !chooseHybrid("reconcilePayments", sp.hasFTS(context.Background())) {
+		t.Fatalf("chooseHybrid = false with FTS present and keyword query; want hybrid")
+	}
+	// Empty keyword query is always vector-only regardless of FTS.
+	if chooseHybrid("   ", sp.hasFTS(context.Background())) {
+		t.Fatalf("chooseHybrid = true for empty query text; want vector-only")
+	}
+}
+
+// TestPgVectorStore_FTSProbeFailureBackoff is the outage log-spam guard (fix 4): a
+// FAILING capability probe is negative-cached for ftsProbeBackoff — within that
+// window the store does NOT re-probe and does NOT re-emit the WARNING — but the
+// failure is NOT cached permanently: once the window elapses the next query re-probes
+// (so a recovered DB is picked up).
+func TestPgVectorStore_FTSProbeFailureBackoff(t *testing.T) {
+	var probes int
+	var buf bytes.Buffer
+	now := time.Unix(1_000_000, 0)
+	s := &PgVectorStore{
+		logger:   slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		ftsProbe: func(context.Context) (bool, error) { probes++; return false, errors.New("db down") },
+		now:      func() time.Time { return now },
+	}
+
+	// First call: probe fails → vector-only, one WARNING.
+	if s.hasFTS(context.Background()) {
+		t.Fatalf("hasFTS = true on probe error; want false (degrade to vector-only)")
+	}
+	if probes != 1 {
+		t.Fatalf("probes = %d after first call; want 1", probes)
+	}
+	if n := strings.Count(buf.String(), "probe failed"); n != 1 {
+		t.Fatalf("warnings = %d after first failure; want 1", n)
+	}
+
+	// Within the backoff window: no re-probe, no new warning (outage does not spam).
+	now = now.Add(ftsProbeBackoff - time.Second)
+	if s.hasFTS(context.Background()) {
+		t.Fatalf("hasFTS = true within backoff; want false")
+	}
+	if probes != 1 {
+		t.Fatalf("probes = %d within backoff window; want 1 (negative-cached)", probes)
+	}
+	if n := strings.Count(buf.String(), "probe failed"); n != 1 {
+		t.Fatalf("warnings = %d within backoff window; want 1 (suppressed)", n)
+	}
+
+	// After the window elapses: re-probe (transient error not permanently cached).
+	now = now.Add(2 * time.Second)
+	_ = s.hasFTS(context.Background())
+	if probes != 2 {
+		t.Fatalf("probes = %d after backoff elapsed; want 2 (re-probe)", probes)
+	}
+	if n := strings.Count(buf.String(), "probe failed"); n != 2 {
+		t.Fatalf("warnings = %d after backoff elapsed; want 2", n)
 	}
 }
 
@@ -96,36 +213,75 @@ func TestRetrieval_IdentifierQueryIncreasesKeywordWeight(t *testing.T) {
 	}
 }
 
-// hybridFakeStore is an in-memory VectorStore that mirrors the production SQL: it
-// blends a per-chunk preset vector score with a keyword score (1.0 when the query
-// token appears in the chunk content) using the SAME combineScores helper and the
-// α supplied by the engine. It lets the identifier-precision behaviour be proven
-// without Postgres (the card's "seeded/fake store" option).
+// hybridFakeStore is an in-memory VectorStore that mirrors the production SQL's
+// Reciprocal Rank Fusion: it RANKs chunks independently on each side — the vector
+// side by the preset VectorScore (descending), the keyword side by whether the query
+// token appears in the content — then fuses with the SAME rrfContribution helper and
+// the α supplied by the engine. Because fusion is rank-based it does NOT depend on
+// engineered score magnitudes, which is the AC-031/AC-032 property under test. It
+// lets the identifier-precision behaviour be proven without Postgres (the card's
+// "seeded/fake store" option).
 type hybridFakeStore struct {
 	chunks []ChunkHit // VectorScore preset as the chunk's true vector similarity
 }
 
 func (s *hybridFakeStore) SearchByVector(_ context.Context, q VectorQuery) ([]ChunkHit, error) {
+	// Vector-only path: rank by preset VectorScore.
+	if strings.TrimSpace(q.QueryText) == "" {
+		out := make([]ChunkHit, len(s.chunks))
+		copy(out, s.chunks)
+		for i := range out {
+			out[i].Score = out[i].VectorScore
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+		return truncate(out, q.TopK), nil
+	}
+
+	rrfK := q.RRFK
+	if rrfK <= 0 {
+		rrfK = defaultRRFK
+	}
+	alpha := q.VectorWeight
 	token := strings.ToLower(strings.TrimSpace(q.QueryText))
+
+	// Vector ranks: every chunk is ranked by descending preset similarity.
+	vorder := make([]ChunkHit, len(s.chunks))
+	copy(vorder, s.chunks)
+	sort.SliceStable(vorder, func(i, j int) bool { return vorder[i].VectorScore > vorder[j].VectorScore })
+	vectorRank := make(map[string]int, len(vorder))
+	for i, c := range vorder {
+		vectorRank[c.ChunkID] = i + 1 // 1-based
+	}
+
+	// Keyword ranks: only chunks whose content contains the token rank on the keyword
+	// side, in iteration order (the fake's stand-in for ts_rank ordering).
+	keywordRank := make(map[string]int, len(s.chunks))
+	kr := 0
+	for _, c := range s.chunks {
+		if strings.Contains(strings.ToLower(c.Content), token) {
+			kr++
+			keywordRank[c.ChunkID] = kr
+		}
+	}
+
 	out := make([]ChunkHit, 0, len(s.chunks))
 	for _, c := range s.chunks {
 		h := c
-		h.KeywordScore = 0
-		if token != "" && strings.Contains(strings.ToLower(c.Content), token) {
-			h.KeywordScore = 1.0
-		}
-		if q.QueryText == "" {
-			h.Score = h.VectorScore // vector-only path
-		} else {
-			h.Score = combineScores(h.VectorScore, h.KeywordScore, q.VectorWeight)
-		}
+		h.VectorScore = rrfContribution(alpha, vectorRank[h.ChunkID], rrfK)
+		h.KeywordScore = rrfContribution(1-alpha, keywordRank[h.ChunkID], rrfK)
+		h.Score = h.VectorScore + h.KeywordScore
 		out = append(out, h)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if q.TopK > 0 && q.TopK < len(out) {
-		out = out[:q.TopK]
+	return truncate(out, q.TopK), nil
+}
+
+// truncate caps out at topK when topK is positive.
+func truncate(out []ChunkHit, topK int) []ChunkHit {
+	if topK > 0 && topK < len(out) {
+		return out[:topK]
 	}
-	return out, nil
+	return out
 }
 
 // TestRetrieval_KeywordSearchFindsExactFunctionName is AC-031: a query for an exact

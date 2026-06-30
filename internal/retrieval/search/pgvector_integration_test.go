@@ -218,12 +218,7 @@ func TestPgVectorANN_FullRecallUnderMultiProject(t *testing.T) {
 // Requires CODEATLAS_DB_DSN; skips cleanly without it so the unit suite stays green.
 func TestBenchRetrieval_p95LatencyWithin1s(t *testing.T) {
 	pool, ctx := connectDB(t)
-	corpus := 5000
-	if v := os.Getenv("CODEATLAS_ANN_CORPUS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			corpus = n
-		}
-	}
+	corpus := annCorpusSize()
 	contents := make([]string, corpus)
 	for i := range contents {
 		contents[i] = fmt.Sprintf("chunk number %d about subsystem %d", i, i%37)

@@ -154,6 +154,10 @@ func TestValidate_PositiveConstraints(t *testing.T) {
 		{"zero db connect timeout", func(c *Config) { c.DB.ConnectTimeout = 0 }},
 		{"negative db max conns", func(c *Config) { c.DB.MaxConns = -1 }},
 		{"min exceeds max", func(c *Config) { c.DB.MinConns = 100; c.DB.MaxConns = 5 }},
+		{"zero hybrid vector weight", func(c *Config) { c.Search.HybridVectorWeight = 0 }},
+		{"hybrid vector weight above one", func(c *Config) { c.Search.HybridVectorWeight = 1.5 }},
+		{"zero hybrid identifier weight", func(c *Config) { c.Search.HybridIdentifierVectorWeight = 0 }},
+		{"negative hybrid identifier weight", func(c *Config) { c.Search.HybridIdentifierVectorWeight = -0.2 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -1,0 +1,158 @@
+version: 1
+generated_at: "2026-06-30T08:03:27Z"
+target: "card/008-hybrid-search (CARD-008, CTX-003 hybrid search) — FINAL review cycle 3/3"
+overall_score: 9.0
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - "internal/retrieval/search/pgvector.go"
+    - "internal/retrieval/search/search.go"
+    - "internal/retrieval/search/export_test.go"
+    - "internal/retrieval/search/hybrid_test.go"
+    - "internal/retrieval/search/hybrid_integration_test.go"
+    - "internal/retrieval/search/pgvector_integration_test.go"
+    - "internal/platform/migrate/migrations/0007_chunks_fts.up.sql"
+    - "internal/platform/migrate/migrations/0007_chunks_fts.down.sql"
+    - "internal/platform/config/config.go"
+    - "app/server/server.go"
+    - "meta/architecture/decisions/adr/0013-hybrid-search-backend.md"
+  not_reached:
+    - "live EXPLAIN plan at 100k scale (load lane, not run here)"
+  confidence: high
+metrics:
+  diff: { files: 8, added: 872, removed: 37 }
+  max_fan_in: { symbol: "search.VectorStore.SearchByVector", callers: 1 }
+  tests_cover_change: true
+  hotspots: ["internal/retrieval/search/pgvector.go"]
+  cochange_missing: []
+
+root_causes: []
+
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 163
+    title: "RRF rank correctness relies on ROW_NUMBER() OVER () preserving inner ORDER BY ... LIMIT order"
+    description: |
+      The per-side rank is assigned by ROW_NUMBER() OVER () at the outer level over an
+      inner subquery that carries ORDER BY <index> LIMIT $8. PostgreSQL preserves the
+      input order into an empty-window WindowAgg in practice, but the SQL standard does
+      not guarantee a subquery's ORDER BY survives into an outer query. If it were ever
+      scrambled, vector_rank/keyword_rank would no longer reflect distance/ts_rank order.
+    suggestion: |
+      Acceptable as-is (idiomatic, and AC-030/AC-031 integration tests would catch gross
+      misordering). If you want a hard guarantee, add an explicit ordering key the window
+      can sort on, but only if it does not reintroduce a sort that defeats the index.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 148
+    title: "active CTE referenced 3x with no tie-break could pick different snapshots on equal created_at"
+    description: |
+      active resolves the snapshot with ORDER BY s.created_at DESC LIMIT 1 and is
+      referenced in the vec inner, kw inner, and final CROSS JOIN. Postgres may inline
+      the CTE; on the astronomically rare event of two snapshots with identical
+      created_at the three references could (in theory) resolve to different rows,
+      mismatching the scored job_id and the citation metadata.
+    suggestion: |
+      Add a deterministic tie-break to active (e.g. ORDER BY s.created_at DESC, s.id DESC)
+      so all references resolve identically regardless of inlining.
+    confidence: low
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/retrieval/search/pgvector.go
+    line: 321
+    title: "hasFTS holds ftsMu across the DB probe call"
+    description: |
+      The capability probe (a DB round-trip) runs while ftsMu is held, serializing
+      concurrent hasFTS callers behind the in-flight probe. Bounded by the negative
+      cache and the one-time success cache, so it is a one-shot cost, not a steady-state
+      hazard.
+    suggestion: |
+      Optional: run the probe outside the lock (double-checked) or use singleflight. Low
+      priority given the result is cached after the first call.
+    confidence: medium
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-004
+    severity: low
+    category: tech-debt
+    type: gap
+    file: internal/retrieval/search/hybrid_integration_test.go
+    line: 170
+    title: "Stale test comment references a vec-branch id tie-break that was removed"
+    description: |
+      The TestHybridSearch_UsesBothIndexes comment still says 'the id tie-break is an
+      incremental sort on top' for the vec branch, but the inner vec ORDER BY is now a
+      pure distance sort with NO id tie-break (the correction this cycle). Harmless but
+      misleading.
+    suggestion: "Update the comment to match the pure ORDER BY distance LIMIT vec inner."
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-005
+    severity: info
+    category: tech-debt
+    type: question
+    file: meta/kanban/cards/CARD-008.md
+    line: 27
+    title: "Card's literal linear-blend formula not matched by RRF implementation (ADR-conformant)"
+    description: |
+      The card text states final_score = α·vector + (1−α)·keyword, but the implementation
+      uses Reciprocal Rank Fusion with α as the side weight (an approved cycle-1 fix for
+      the score-scale mismatch). ADR-0013 mandates a postgres-native single-round-trip
+      configurable hybrid but is formula-agnostic, so RRF conforms; AC-031/AC-032 are
+      still satisfied via the 1−α keyword weight.
+    suggestion: "Out of file scope; consider updating the card text to say RRF for traceability."
+    confidence: high
+    source: model
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-006
+    severity: info
+    category: ops
+    type: gap
+    file: internal/retrieval/search/hybrid_integration_test.go
+    line: 243
+    title: "AC-079 literal 100k threshold exercised only in the load lane, not CI"
+    description: |
+      annCorpusSize() defaults to 5000 in CI and reads CODEATLAS_ANN_CORPUS=100000 for
+      the load lane. The cycle-2 finding (not env-driven) is resolved; the residual is
+      that the AC's literal 100k p95 is only proven in the load lane. Documented,
+      reasonable engineering trade-off.
+    suggestion: "Ensure the load lane is actually run pre-release with CODEATLAS_ANN_CORPUS=100000."
+    confidence: high
+    source: model
+    root_cause: null
+    status: open
+    fixed_in: null
+    dismissed_reason: null

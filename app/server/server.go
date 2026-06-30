@@ -191,7 +191,7 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 		embedder = retrievalembed.NewHashClient()
 	}
 
-	engine, err := search.NewEngine(embedder, search.NewPgVectorStore(pool), search.Options{
+	engine, err := search.NewEngine(embedder, search.NewPgVectorStore(pool, search.WithLogger(logger)), search.Options{
 		Timeout: cfg.DB.QueryTimeout,
 		Hybrid: search.HybridConfig{
 			VectorWeight:           cfg.Search.HybridVectorWeight,

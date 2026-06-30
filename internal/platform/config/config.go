@@ -146,8 +146,8 @@ type EmbeddingConfig struct {
 }
 
 // SearchConfig tunes the CTX-003 hybrid search scoring (FR-011, ADR-0013). The
-// weights configure the α in final_score = α·vector + (1−α)·keyword. Both must be
-// in (0,1]; an out-of-range value falls back to the engine default.
+// weights configure the α used as the RRF side weight (w_vec = α, w_kw = 1−α). Both
+// must be in (0,1]; an out-of-range value is rejected by Validate (fail fast).
 type SearchConfig struct {
 	// HybridVectorWeight is the default α (vector weight) for natural-language
 	// questions. Defaults to 0.6 (ADR-0013).
@@ -381,6 +381,16 @@ func (c Config) Validate() error {
 		if v <= 0 {
 			return fmt.Errorf("config: %s must be > 0, got %d", name, v)
 		}
+	}
+	// Hybrid search weights are the α used as the RRF side weight; they must be a
+	// real weight in (0,1]. Unlike the engine's normalized() snapping, config fails
+	// fast so a misconfigured deployment is rejected at load, consistent with the
+	// other validated knobs.
+	if c.Search.HybridVectorWeight <= 0 || c.Search.HybridVectorWeight > 1 {
+		return fmt.Errorf("config: search.hybrid_vector_weight must be in (0,1], got %v", c.Search.HybridVectorWeight)
+	}
+	if c.Search.HybridIdentifierVectorWeight <= 0 || c.Search.HybridIdentifierVectorWeight > 1 {
+		return fmt.Errorf("config: search.hybrid_identifier_vector_weight must be in (0,1], got %v", c.Search.HybridIdentifierVectorWeight)
 	}
 	if c.DB.MinConns < 0 {
 		return fmt.Errorf("config: db.min_conns must be >= 0, got %d", c.DB.MinConns)
