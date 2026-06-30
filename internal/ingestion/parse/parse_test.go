@@ -8,6 +8,7 @@ import (
 
 	"github.com/adverax/codeatlas/internal/ingestion/chunk"
 	"github.com/adverax/codeatlas/internal/ingestion/parse"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/astx"
 )
 
 // TestIngestion_SkipsBinaryDocFiles covers AC-009: a binary file (e.g. a .docx
@@ -166,6 +167,9 @@ func TestChunkText_OverlapAndBoundary(t *testing.T) {
 	}
 }
 
+// TestChunkSQL_MigrationOrderMetadata verifies the CARD-012 statement-level SQL
+// chunker still tags every chunk with the filename-derived migration_order, while
+// now classifying each statement (CARD-012 upgrades the CARD-005 text-level path).
 func TestChunkSQL_MigrationOrderMetadata(t *testing.T) {
 	t.Parallel()
 	sql := "CREATE TABLE foo (id int);\nINSERT INTO foo VALUES (1);\n"
@@ -173,16 +177,17 @@ func TestChunkSQL_MigrationOrderMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chunk: %v", err)
 	}
-	if len(chunks) == 0 {
-		t.Fatal("expected at least one SQL chunk")
+	if len(chunks) < 2 {
+		t.Fatalf("expected statement-level chunks (CREATE + INSERT), got %d", len(chunks))
 	}
 	for _, c := range chunks {
-		if c.Type() != chunk.TypeSQL {
-			t.Fatalf("chunk type = %q, want sql", c.Type())
+		if c.Meta(astx.MetaMigrationOrder) != "0005" {
+			t.Fatalf("migration_order = %q, want 0005", c.Meta(astx.MetaMigrationOrder))
 		}
-		if c.SymbolName() != "migration:0005" {
-			t.Fatalf("symbol = %q, want migration:0005", c.SymbolName())
-		}
+	}
+	create := findBySymbol(chunks, "foo")
+	if create == nil || create.Type() != chunk.TypeSQLCreateTable {
+		t.Fatalf("expected a sql_create_table chunk for foo, got %+v", create)
 	}
 }
 

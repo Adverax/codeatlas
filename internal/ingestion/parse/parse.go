@@ -1,14 +1,19 @@
-// Package parse implements the text-level Parser & Chunker (COMP-012, Level 1) of
-// the CTX-002 Ingestion bounded context.
+// Package parse implements the Parser & Chunker (COMP-012) of the CTX-002
+// Ingestion bounded context, dispatching by language between Level-1 text
+// chunking and Level-2 AST-aware chunking.
 //
-// For every candidate file — regardless of language — it splits content into
-// chunks of at most MaxTokens tokens, each carrying file_path and line_range
-// (FR-004). Markdown is chunked by section with the heading path preserved
-// (FR-003, e.g. "README.md > Getting Started > Database Setup"); SQL is chunked
-// at the text level with migration-order metadata; every other language (Go,
-// Java, Python, ...) falls back to the bounded-size splitter with overlap.
-// AST-aware chunking for Go/Java/SQL is a later card (CARD-012); this package is
-// deliberately language-agnostic.
+// Markdown is chunked by section with the heading path preserved (FR-003, e.g.
+// "README.md > Getting Started > Database Setup"). Go, Java and SQL are chunked
+// structurally (FR-005, CARD-012): Go via go/parser (one func/method/type per
+// chunk with package/receiver/imports metadata, sub-package goast), Java via a
+// brace-aware structural parser (classes/methods + Spring stereotypes, javaast),
+// and SQL at the statement level (one DDL per chunk with table/operation/migration
+// metadata, sqlast). Every other language (Python, Ruby, ...) falls back to the
+// bounded-size splitter with overlap (FR-004, ≤MaxTokens per chunk). A Go/Java
+// file that fails AST parsing degrades to the text splitter tagged
+// TypeTextFallback so the file is still indexed (AC-014). content_hash keys on
+// (content, chunk_type, symbol_name) per ADR-0005, so AST chunks dedup on their
+// symbol across reindexes.
 //
 // Binary and empty files never reach the chunker — they are filtered upstream by
 // the structure detector (COMP-010); files with a detected secret are excluded by
@@ -26,6 +31,10 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/adverax/codeatlas/internal/ingestion/chunk"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/astx"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/goast"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/javaast"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/sqlast"
 )
 
 // Defaults for the bounded-size splitter (FR-004: ≤512 tokens with overlap).
@@ -97,10 +106,36 @@ func (c *Chunker) Chunk(projectID, filePath, language string, content []byte) ([
 	case "markdown":
 		return c.chunkMarkdown(projectID, filePath, text)
 	case "sql":
-		return c.chunkSQL(projectID, filePath, text)
+		return c.chunkSQL(projectID, filePath, content, text)
+	case "go", "golang":
+		return c.chunkGo(projectID, filePath, content, text)
+	case "java":
+		return c.chunkJava(projectID, filePath, content, text)
 	default:
 		return c.chunkText(projectID, filePath, language, text)
 	}
+}
+
+// chunkGo performs Level-2 AST-aware chunking of Go source (FR-005, AC-013). A
+// syntax error degrades to the Level-1 size+overlap splitter for that file, with
+// the chunks tagged TypeTextFallback so the fallback is observable (AC-014) — the
+// chunker never returns an error for malformed Go, so the file is still indexed.
+func (c *Chunker) chunkGo(projectID, filePath string, content []byte, text string) ([]chunk.Chunk, error) {
+	segs, err := goast.Parse(content)
+	if err != nil {
+		return c.chunkTextAs(projectID, filePath, "go", text, chunk.TypeTextFallback)
+	}
+	return astx.ToChunks(projectID, filePath, "go", segs, c.opts.MaxTokens)
+}
+
+// chunkJava performs structural chunking of Java source (FR-005). A structural
+// inconsistency degrades to text chunking tagged TypeTextFallback.
+func (c *Chunker) chunkJava(projectID, filePath string, content []byte, text string) ([]chunk.Chunk, error) {
+	segs, err := javaast.Parse(content)
+	if err != nil {
+		return c.chunkTextAs(projectID, filePath, "java", text, chunk.TypeTextFallback)
+	}
+	return astx.ToChunks(projectID, filePath, "java", segs, c.opts.MaxTokens)
 }
 
 var headingRE = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*#*\s*$`)
@@ -209,14 +244,29 @@ func (c *Chunker) emitSection(projectID, filePath, symbol string, hp, lines []st
 	return out, nil
 }
 
-// chunkSQL splits SQL at the text level, tagging chunks with the migration order
-// derived from the filename (e.g. "0005_chunks.sql" → "0005"). Full SQL AST
-// parsing is CARD-012.
-func (c *Chunker) chunkSQL(projectID, filePath, text string) ([]chunk.Chunk, error) {
+// chunkSQL performs Level-2 statement-level chunking of SQL (FR-005, AC-015):
+// one chunk per DDL statement (CREATE/ALTER TABLE, CREATE INDEX/VIEW/FUNCTION/
+// TRIGGER) carrying table_name, operation_type and migration_order. If the
+// statement scanner yields nothing usable it degrades to the Level-1 text SQL
+// splitter so the file is still indexed.
+func (c *Chunker) chunkSQL(projectID, filePath string, content []byte, text string) ([]chunk.Chunk, error) {
+	segs, err := sqlast.Parse(content, filePath)
+	if err != nil || len(segs) == 0 {
+		return c.chunkSQLText(projectID, filePath, text)
+	}
+	return astx.ToChunks(projectID, filePath, "sql", segs, c.opts.MaxTokens)
+}
+
+// chunkSQLText is the CARD-005 text-level SQL fallback: bounded blocks tagged with
+// the filename-derived migration order. Used only when statement scanning yields
+// no statements (e.g. a comment-only or seed-data file).
+func (c *Chunker) chunkSQLText(projectID, filePath, text string) ([]chunk.Chunk, error) {
 	order := migrationOrder(filePath)
 	symbol := ""
+	meta := map[string]string{}
 	if order != "" {
 		symbol = "migration:" + order
+		meta[astx.MetaMigrationOrder] = order
 	}
 	pieces := c.splitLines(splitLines(text), 1)
 	out := make([]chunk.Chunk, 0, len(pieces))
@@ -230,6 +280,7 @@ func (c *Chunker) chunkSQL(projectID, filePath, text string) ([]chunk.Chunk, err
 			Language:   "sql",
 			StartLine:  p.startLine,
 			EndLine:    p.endLine,
+			Metadata:   meta,
 		})
 		if err != nil {
 			return nil, err
@@ -243,13 +294,20 @@ func (c *Chunker) chunkSQL(projectID, filePath, text string) ([]chunk.Chunk, err
 // (FR-004): ≤MaxTokens tokens per chunk with OverlapTokens carried across each
 // boundary.
 func (c *Chunker) chunkText(projectID, filePath, language, text string) ([]chunk.Chunk, error) {
+	return c.chunkTextAs(projectID, filePath, language, text, chunk.TypeText)
+}
+
+// chunkTextAs is the bounded-size splitter with a caller-chosen chunk type. The
+// AST dispatch arms use it with chunk.TypeTextFallback so a Go/Java file that
+// failed AST parsing is still indexed but observably degraded (AC-014).
+func (c *Chunker) chunkTextAs(projectID, filePath, language, text string, typ chunk.Type) ([]chunk.Chunk, error) {
 	pieces := c.splitLines(splitLines(text), 1)
 	out := make([]chunk.Chunk, 0, len(pieces))
 	for _, p := range pieces {
 		built, err := chunk.New(chunk.Params{
 			ProjectID: projectID,
 			Content:   p.text,
-			Type:      chunk.TypeText,
+			Type:      typ,
 			FilePath:  filePath,
 			Language:  language,
 			StartLine: p.startLine,

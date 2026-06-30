@@ -3,6 +3,7 @@ package index_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/adverax/codeatlas/internal/ingestion/index"
 	"github.com/adverax/codeatlas/internal/ingestion/job"
 	"github.com/adverax/codeatlas/internal/ingestion/parse"
+	"github.com/adverax/codeatlas/internal/ingestion/parse/astx"
 )
 
 // fakeStore is an in-memory chunk store that satisfies both the index.ChunkWriter
@@ -215,12 +217,15 @@ func TestIngestion_IndexesDocumentationTypes(t *testing.T) {
 		}
 		store.mu.Lock()
 		defer store.mu.Unlock()
+		// CARD-012 upgrades SQL to statement-level chunking: each statement is a
+		// distinct DDL/statement chunk still tagged with the filename migration
+		// order (AC-008 metadata is preserved, AC-015 adds statement granularity).
 		for _, c := range store.byHash {
-			if c.Type() != chunk.TypeSQL {
-				t.Errorf("chunk type = %q, want %q for SQL migration (AC-008)", c.Type(), chunk.TypeSQL)
+			if !strings.HasPrefix(string(c.Type()), "sql") {
+				t.Errorf("chunk type = %q, want a sql_* statement type for SQL migration", c.Type())
 			}
-			if c.SymbolName() != "migration:0005" {
-				t.Errorf("symbol = %q, want %q (AC-008 migration-order metadata)", c.SymbolName(), "migration:0005")
+			if c.Meta(astx.MetaMigrationOrder) != "0005" {
+				t.Errorf("migration_order = %q, want %q (AC-008 migration-order metadata)", c.Meta(astx.MetaMigrationOrder), "0005")
 			}
 		}
 	})

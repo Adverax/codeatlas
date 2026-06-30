@@ -38,6 +38,39 @@ const (
 	// TypeSQL is a SQL statement group produced by the text-level SQL splitter; it
 	// carries migration-order metadata in SymbolName (full AST is CARD-012).
 	TypeSQL Type = "sql"
+	// TypeTextFallback is a bounded text block emitted when a Level-2 AST parser
+	// (Go/Java) fails on a file and the chunker degrades to the size+overlap
+	// splitter for that file (FR-005, AC-014). It is distinct from TypeText so the
+	// fallback is observable and so a later successful parse re-embeds (ADR-0005).
+	TypeTextFallback Type = "text_fallback"
+
+	// Go AST chunk types (CARD-012, FR-005): one structural element per chunk.
+	TypeGoPackage   Type = "go_package"
+	TypeGoImports   Type = "go_imports"
+	TypeGoConst     Type = "go_const"
+	TypeGoVar       Type = "go_var"
+	TypeGoType      Type = "go_type"
+	TypeGoStruct    Type = "go_struct"
+	TypeGoInterface Type = "go_interface"
+	TypeGoFunc      Type = "go_func"
+	TypeGoMethod    Type = "go_method"
+
+	// Java structural chunk types (CARD-012, FR-005).
+	TypeJavaImports     Type = "java_imports"
+	TypeJavaClass       Type = "java_class"
+	TypeJavaInterface   Type = "java_interface"
+	TypeJavaEnum        Type = "java_enum"
+	TypeJavaMethod      Type = "java_method"
+	TypeJavaConstructor Type = "java_constructor"
+
+	// SQL statement-level chunk types (CARD-012, FR-005, AC-015).
+	TypeSQLCreateTable    Type = "sql_create_table"
+	TypeSQLAlterTable     Type = "sql_alter_table"
+	TypeSQLCreateIndex    Type = "sql_create_index"
+	TypeSQLCreateView     Type = "sql_create_view"
+	TypeSQLCreateFunction Type = "sql_create_function"
+	TypeSQLCreateTrigger  Type = "sql_create_trigger"
+	TypeSQLStatement      Type = "sql_statement"
 )
 
 // Errors returned by the aggregate when a construction would violate an invariant.
@@ -61,6 +94,13 @@ type Params struct {
 	StartLine   int
 	EndLine     int
 	HeadingPath []string
+	// Metadata carries the optional structural attributes an AST-aware parser
+	// extracts (CARD-012, FR-005): package_name, receiver_name, imports for Go;
+	// class_name, method_name, stereotype for Java; table_name, operation_type,
+	// migration_order for SQL. It is descriptive only and is deliberately NOT part
+	// of ContentHash — dedup keys on (content, chunk_type, symbol_name) per
+	// ADR-0005, so enriching metadata never re-embeds an otherwise-identical chunk.
+	Metadata map[string]string
 }
 
 // Chunk is the AGG-003 aggregate root. Its zero value is invalid; construct one
@@ -75,6 +115,7 @@ type Chunk struct {
 	startLine   int
 	endLine     int
 	headingPath []string
+	metadata    map[string]string
 	embedding   []float32
 }
 
@@ -102,7 +143,21 @@ func New(p Params) (Chunk, error) {
 		startLine:   p.StartLine,
 		endLine:     p.EndLine,
 		headingPath: append([]string(nil), p.HeadingPath...),
+		metadata:    copyMeta(p.Metadata),
 	}, nil
+}
+
+// copyMeta returns a defensive copy of m (nil for an empty map) so a Chunk never
+// shares its metadata map with the caller.
+func copyMeta(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // ContentHash returns SHA-256(content \x00 chunk_type \x00 symbol_name) (ADR-0005).
@@ -152,6 +207,14 @@ func (c Chunk) HeadingPath() []string {
 func (c Chunk) Embedding() []float32 {
 	return append([]float32(nil), c.embedding...)
 }
+
+// Metadata returns a copy of the chunk's structural metadata (CARD-012), or nil
+// when none was attached. The copy keeps the aggregate immutable.
+func (c Chunk) Metadata() map[string]string { return copyMeta(c.metadata) }
+
+// Meta returns the value of a single metadata key (empty string when absent),
+// avoiding a map copy for the common single-field lookup.
+func (c Chunk) Meta(key string) string { return c.metadata[key] }
 
 // HeadingPathString renders the heading path as "A > B > C" for display and
 // retrieval breadcrumbs (FR-003); empty for non-Markdown chunks.

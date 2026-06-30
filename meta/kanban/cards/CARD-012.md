@@ -64,4 +64,54 @@ Ensure `content_hash = SHA-256(chunk_text + chunk_type + symbol_name)` is comput
 
 ## Worktree notes
 
-—
+### CARD-012 implementation (2026-06-30, branch card/012-ast-chunking)
+
+Extended the COMP-012 Parser & Chunker with Level-2 AST-aware chunking for Go,
+Java and SQL, wired into the existing `parse` language dispatch. Markdown/text and
+the CARD-005 text path are unchanged; only `internal/ingestion/parse/**` and its
+tests were touched (plus additive metadata fields on `internal/ingestion/chunk`
+and one superseded SQL-contract assertion in `internal/ingestion/index/index_test`
+and the obsolete CARD-005 SQL parse test). No dependencies added — stdlib only.
+
+What was built:
+- **Go AST chunker** (`parse/goast`, stdlib `go/parser`+`go/ast`): one chunk per
+  package / import block / const / var / type / struct / interface / func / method.
+  Methods carry `receiver_name` + `related_symbols`; every symbol carries
+  `package_name` and the file `imports`. Doc comments travel with their symbol.
+- **Java structural parser** (`parse/javaast`): pragmatic, dependency-free,
+  brace-aware splitter over a comment/string-masked view (no clean pure-Go full
+  Java AST exists; CGo/tree-sitter is forbidden — limitation documented in the
+  package doc). Emits class/interface/enum/method/constructor chunks with
+  `class_name`/`method_name`/`package_name` and Spring stereotypes
+  (@Controller/@RestController→controller, @Service, @Repository, @Component,
+  @Configuration; method-level @Scheduled→scheduled-job, @EventListener→
+  event-listener). Unbalanced braces → text_fallback.
+- **SQL statement-level chunker** (`parse/sqlast`): tokeniser respecting strings,
+  line/block comments and dollar-quoted bodies; one chunk per statement classified
+  as CREATE/ALTER TABLE, CREATE INDEX/VIEW/FUNCTION/TRIGGER (+ generic statement),
+  carrying `table_name`, `operation_type`, `migration_order`, `file_path` and line
+  range. Upgrades the CARD-005 text-level SQL path (kept as fallback for
+  comment/seed-only files).
+- **Shared plumbing** (`parse/astx`): language-neutral `Segment`, metadata-key
+  constants, and `ToChunks` which sub-splits oversized segments (e.g. a huge
+  function) into ≤MaxTokens pieces that keep the parent symbol/type/metadata
+  (FR-004 ≤512-token guidance) with a `part` marker.
+- **Symbol metadata**: added `Metadata map[string]string` (+ `Metadata()`/`Meta()`)
+  to the Chunk aggregate. Deliberately NOT part of content_hash, which still keys on
+  (content, chunk_type, symbol_name) per ADR-0005 — so re-chunking a changed
+  function re-embeds only affected chunks; renaming a symbol changes its hash;
+  enriching metadata never forces a re-embed.
+- **Resilience**: a Go/Java parse failure falls back to the Level-1 splitter tagged
+  `chunk_type=text_fallback` (file still indexed, no crash, no error); SQL falls
+  back to text SQL. New chunk types added for all of the above.
+
+Tests (table-driven, in `parse_test`): AC-013 Go symbol extraction,
+AC-014 Go parse-error→text_fallback, AC-015 SQL 3×CREATE TABLE+2×CREATE INDEX,
+Go struct/interface, large-function sub-split, content_hash stability on
+symbol/body change, Java class/method/constructor/stereotypes (+ stereotype table),
+Java unbalanced-brace fallback, SQL view/function/trigger/alter with dollar-quote.
+
+Results: `go build ./...`, `go test ./...` (incl. `-race` on parse/chunk/index),
+`go vet ./...`, and `make archcheck` (cmd/archcheck) all green. NFR-007 holds —
+new sub-packages live under `internal/ingestion` and import only `chunk`/`astx`
+within the same context plus the stdlib.
