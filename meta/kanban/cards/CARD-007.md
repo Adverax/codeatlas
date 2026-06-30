@@ -154,4 +154,26 @@ The total answer latency (embed + retrieve + assemble + LLM) must be ≤10 s p95
 
 ## Worktree notes
 
-—
+### CARD-007 implementation (branch card/007-answer-generation)
+
+Built the Answer Generator / LLM ACL and wired it into the CARD-006 Generator seam.
+
+**LLM ACL (COMP-021, EXT-002):** new package `internal/retrieval/generation`.
+- `Provider` port + `RESTProvider` adapter (OpenAI/Anthropic-compatible chat-completions). Resilience: per-attempt timeout, bounded retries with exponential backoff on 5xx/429/transport errors, 4xx fails fast, exhausted retries → typed `*UnavailableError` (→ 503 `llm_unavailable`, AC-018).
+- `Generator.Generate` orchestrates the ACL: insufficient-evidence short-circuit → policy enforcement → mask → prompt → LLM call → parse → citation enforcement.
+
+**Answer assembly (FR-007):** the LLM is prompted for strict JSON `{facts[],reasoning[],assumptions[]}` where each fact cites 1-based chunk numbers. `renderText` produces distinct Facts / Reasoning / Assumptions sections; assumptions are labelled "(unconfirmed)" (AC-020/021/022).
+
+**Citation enforcement (INV-009, FR-006/COMP-023):** facts are re-grounded against the retrieved chunks — a fact whose cited indices don't resolve is dropped (no unsourced claim in Facts, AC-021). Confident answers carry the de-duplicated union of fact citations (`{file_path,start_line,end_line,symbol,snapshot_id,commit_hash}`); an answer with zero resolvable citations is downgraded to the insufficient-evidence response. Unparseable LLM output is also downgraded (no hallucination leaks).
+
+**Insufficient evidence (INV-010, FR-008):** when the read path flags insufficiency or context is empty, an explicit "cannot confirm / insufficient" answer is returned with NO LLM call (deterministic; AC-017/023/024).
+
+**LLM data policy (ADR-0017, AC-058):** `PolicyProvider` port resolved over CTX-001 in app/server. `deny` → `*PolicyDeniedError` short-circuit before any EXT-002 call (→ 503 `llm_policy_denied`); `mask` → assembled prompt redacted before send.
+
+**Masker approach (archcheck):** factored a shared `internal/platform/secretmask` masker into the platform shared kernel (NOT importing CTX-002 ingestion/secret). It reuses the ADR-0014 gitleaks-style named ruleset + high-entropy assignment fallback, but redacts matched values in place (`[REDACTED:kind]`), returning kinds only — never the secret value. generation imports it from platform, keeping archcheck green.
+
+**Wiring:** `query.Generator` seam fleshed out (rich `Answer` with Facts/Reasoning/Assumptions/Citations + telemetry); `SubmitQuestion` calls the generator, records the answer on the turn, propagates typed errors (no half-answered turn on failure). `httpapi` adds the `answer` response object + maps `llm_unavailable`/`llm_policy_denied`. `api/openapi.yaml` extended (Answer/Fact/Citation schemas, 503 codes). `internal/platform/config` gains an optional `LLMConfig` (CODEATLAS_LLM_*); generator nil when no endpoint (read-path-only dev). Telemetry (LLMCall/AnswerGenerated: model/latency/tokens/cost) via a collector adapter.
+
+**Out of scope (noted):** FR-025 is a UI panel (`TestUI_*`); the frontend does not exist. This card exposes the citation records inside the answer response (the data the panel needs); a standalone source-view endpoint (AC-074/075/076) is deferred to the UI sprint (card UI pending: true). Conversation/answer state kept in the existing in-memory store (no migration 0008 needed; no AC required DB persistence).
+
+**Results:** `go build ./...` + `-tags=integration` ✓; `go vet ./...` ✓; `go test ./...` ✓; `go test -race ./internal/retrieval/...` ✓; `make archcheck` ✓ (no cross-context imports; CTX-002 ingestion never imported); golangci-lint ✓ (0 issues) on the new packages. New unit/contract tests: answer split, citation enforcement (INV-009), insufficient-evidence (INV-010), deny short-circuit, mask redaction (no secret in EXT-002 payload), REST retry/timeout/4xx-fail-fast, endpoint contract (answer+citations / insufficient / llm_unavailable / llm_policy_denied), NFR-002 p95 budget harness.

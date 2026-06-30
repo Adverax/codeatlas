@@ -22,11 +22,13 @@ import (
 	"github.com/adverax/codeatlas/internal/platform/postgres"
 	"github.com/adverax/codeatlas/internal/platform/redisclient"
 	projectmanagement "github.com/adverax/codeatlas/internal/projectmanagement"
+	pmconfig "github.com/adverax/codeatlas/internal/projectmanagement/config"
 	"github.com/adverax/codeatlas/internal/projectmanagement/githost"
 	"github.com/adverax/codeatlas/internal/projectmanagement/httpapi"
 	pmrepo "github.com/adverax/codeatlas/internal/projectmanagement/repository"
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
 	retrievalembed "github.com/adverax/codeatlas/internal/retrieval/embed"
+	"github.com/adverax/codeatlas/internal/retrieval/generation"
 	retrievalhttp "github.com/adverax/codeatlas/internal/retrieval/httpapi"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 	"github.com/adverax/codeatlas/internal/retrieval/search"
@@ -108,8 +110,9 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		} else {
 			logger.Warn("projects: no encryption key configured; repository connection disabled")
 		}
+		pmRepo := projectmanagement.NewPgRepository(pool)
 		pmSvc := projectmanagement.NewService(
-			projectmanagement.NewPgRepository(pool),
+			pmRepo,
 			githost.NewGitHub(),
 			cipher,
 			logger,
@@ -122,7 +125,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		// EXT-003 (REST adapter when configured, else a deterministic local
 		// embedder matching the dev ingestion path). Telemetry flows through the
 		// shared collector (COMP-030, ADR-0009).
-		retrievalSvc, rerr := buildRetrievalService(cfg, pool, logger, reg)
+		retrievalSvc, rerr := buildRetrievalService(cfg, pool, logger, reg, pmRepo)
 		if rerr != nil {
 			return rerr
 		}
@@ -173,7 +176,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 // schema (ADR-0007), the context assembler (FR-013), and the Query & Conversation
 // Service (COMP-017, FR-023). The conversation context is kept in-process
 // (sliding window); a Redis-backed store can replace it without touching callers.
-func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, reg *metrics.Registry) (*query.Service, error) {
+func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, reg *metrics.Registry, pmRepo *projectmanagement.PgRepository) (*query.Service, error) {
 	var embedder retrievalembed.Client
 	if cfg.Embedding.Endpoint != "" {
 		rest, err := retrievalembed.NewRESTClient(retrievalembed.RESTOptions{
@@ -204,14 +207,103 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 
 	assembler := assembly.New(assembly.Options{})
 	col := collector.New(logger, reg)
+
+	// CARD-007 answer generator (COMP-021, EXT-002). When no LLM endpoint is
+	// configured the generator is left nil and the service returns only the
+	// assembled context (development without an external LLM). When configured, the
+	// generator owns the EXT-002 anti-corruption layer: LLM data-policy enforcement
+	// (deny/mask, ADR-0017) resolved over the CTX-001 project store, citation
+	// enforcement (INV-009), and the insufficient-evidence path (INV-010).
+	var gen query.Generator
+	if cfg.LLM.Endpoint != "" {
+		provider, perr := generation.NewRESTProvider(generation.RESTOptions{
+			Endpoint:   cfg.LLM.Endpoint,
+			APIKey:     cfg.LLM.APIKey,
+			Model:      cfg.LLM.Model,
+			Timeout:    cfg.LLM.CallTimeout,
+			MaxRetries: cfg.LLM.MaxRetries,
+		})
+		if perr != nil {
+			return nil, perr
+		}
+		g, gerr := generation.New(
+			provider,
+			policyAdapter{repo: pmRepo},
+			nil, // shared platform masker (ADR-0017)
+			collectorTelemetry{col: col},
+			generation.Options{
+				Model:       cfg.LLM.Model,
+				MaxTokens:   cfg.LLM.MaxTokens,
+				Temperature: cfg.LLM.Temperature,
+			},
+		)
+		if gerr != nil {
+			return nil, gerr
+		}
+		gen = g
+	} else {
+		logger.Warn("CODEATLAS_LLM_ENDPOINT unset; answer generation disabled (retrieval returns assembled context only)")
+	}
+
 	return query.NewService(
 		query.NewMemoryStore(0),
 		engine,
 		assembler,
 		col,
-		nil, // generator seam (CARD-007)
+		gen,
 		query.Options{},
 	)
+}
+
+// policyAdapter resolves the CTX-001 per-project LLM data policy (FR-020) into the
+// generation context's policy enum, without the generation package importing CTX-001
+// (NFR-007). A read error or an unknown value fails closed to deny.
+type policyAdapter struct {
+	repo *projectmanagement.PgRepository
+}
+
+func (a policyAdapter) LLMDataPolicy(ctx context.Context, projectID string) (generation.DataPolicy, error) {
+	p, err := a.repo.GetLLMDataPolicy(ctx, projectID)
+	if err != nil {
+		return generation.PolicyDeny, err
+	}
+	switch p {
+	case pmconfig.PolicyAllowExternalLLM:
+		return generation.PolicyAllow, nil
+	case pmconfig.PolicyMaskSensitiveData:
+		return generation.PolicyMask, nil
+	case pmconfig.PolicyDenyExternalLLM:
+		return generation.PolicyDeny, nil
+	default:
+		// Unknown/unset value fails closed: do not send data to EXT-002.
+		return generation.PolicyDeny, nil
+	}
+}
+
+// collectorTelemetry adapts the shared observability collector to the generation
+// Telemetry port (primitive-typed) so generation need not import the observability
+// library directly.
+type collectorTelemetry struct {
+	col *collector.Collector
+}
+
+func (t collectorTelemetry) LLMCall(ctx context.Context, projectID, model string, maxTokens int, temperature float64, promptChars int) {
+	t.col.LLMCall(ctx, projectID, collector.LLMParams{
+		Model:       model,
+		MaxTokens:   maxTokens,
+		Temperature: temperature,
+		PromptChars: promptChars,
+	})
+}
+
+func (t collectorTelemetry) AnswerGenerated(ctx context.Context, projectID, questionID, model string, llmLatency time.Duration, tokenCount int, costUSD float64) {
+	t.col.AnswerGenerated(ctx, projectID, collector.AnswerResult{
+		QuestionID: questionID,
+		Model:      model,
+		LLMLatency: llmLatency,
+		TokenCount: tokenCount,
+		CostUSD:    costUSD,
+	})
 }
 
 func writeStatus(w http.ResponseWriter, code int, status string) {

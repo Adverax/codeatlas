@@ -37,25 +37,67 @@ type Observer interface {
 	ContextAssembly(ctx context.Context, projectID string, tokens int)
 }
 
-// Generator is the answer-generation seam (CARD-007). It consumes the assembled
-// context and produces a cited answer (enforcing INV-009/INV-010). This card never
-// calls it; it exists so SubmitQuestion can be extended without changing callers.
+// Generator is the answer-generation seam (CARD-007, COMP-021). It consumes the
+// assembled context and produces a cited answer, enforcing the AGG-004 invariants:
+// INV-009 (an answered answer carries >=1 citation) and INV-010 (insufficient
+// evidence is stated, never fabricated). It is implemented by
+// internal/retrieval/generation and wired in at construction; when nil the service
+// stops at the assembled context (CARD-006 read path).
 type Generator interface {
 	Generate(ctx context.Context, in GenerateInput) (Answer, error)
 }
 
-// GenerateInput is the (future) generator input.
+// GenerateInput is the generator input: the question, the token-budgeted assembled
+// context, the prior conversation turns (for follow-up coherence), and the
+// INV-010 insufficiency signal computed by the retrieval read path.
 type GenerateInput struct {
 	ProjectID            string
+	QuestionID           string
 	Question             string
+	SnapshotID           string
 	Context              assembly.AssembledContext
+	Conversation         []Turn
 	InsufficientEvidence bool
 }
 
-// Answer is the (future) generated answer. Defined here as the seam's return type.
+// Citation is a COMP-023 citation record grounding a factual claim in a retrieved
+// chunk (FR-006/FR-025): the file/line range, the enclosing symbol, and the
+// snapshot/commit provenance the claim was drawn from.
+type Citation struct {
+	ChunkID    string
+	FilePath   string
+	StartLine  int
+	EndLine    int
+	SymbolName string
+	Language   string
+	SnapshotID string
+	CommitHash string
+}
+
+// Fact is a single claim in the answer's Facts section. Per INV-010, no fact may
+// appear without grounding: every Fact carries >=1 Citation.
+type Fact struct {
+	Statement string
+	Citations []Citation
+}
+
+// Answer is the generated, grounded answer (FR-006/FR-007/FR-008). It separates
+// Facts (directly evidenced, each cited), Reasoning (inferences over the facts),
+// and Assumptions (unconfirmed statements made under insufficient data). Citations
+// is the de-duplicated union of every fact's citations and is non-empty whenever
+// InsufficientEvidence is false (INV-009).
 type Answer struct {
-	Text      string
-	Citations []assembly.ContextChunk
+	Text                 string
+	Facts                []Fact
+	Reasoning            []string
+	Assumptions          []string
+	Citations            []Citation
+	InsufficientEvidence bool
+	// Model, TokenCount and CostUSD are LLM telemetry surfaced for observability
+	// (AC-072/AC-085). They are zero on the insufficient-evidence path (no call).
+	Model      string
+	TokenCount int
+	CostUSD    float64
 }
 
 // noopObserver is used when no Observer is supplied.
@@ -202,6 +244,11 @@ type SubmitQuestionResult struct {
 	// NeedsClarification is set when a follow-up referenced prior context but the
 	// session had no prior turn to resolve it against (AC-070): no scope assumed.
 	NeedsClarification bool
+	// Answer is the generated, cited answer (CARD-007). It is nil when no Generator
+	// is configured (CARD-006 read-path-only deployment); when present its
+	// InsufficientEvidence mirrors the read-path signal and its Citations satisfy
+	// INV-009 for a confident answer.
+	Answer *Answer
 }
 
 // SubmitQuestion runs the retrieval read path: ground the question against the
@@ -254,13 +301,41 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 
 	insufficient := isInsufficient(hits, s.opts.SufficiencyThreshold)
 
-	// Record the turn so subsequent follow-ups can resolve against it (FR-023).
-	// The Answer is filled by CARD-007's generator; here it stays empty.
-	conv.AddTurn(Turn{
+	// Generate the grounded answer through the Generator seam (CARD-007). The
+	// generator owns the EXT-002 anti-corruption layer: LLM data-policy enforcement
+	// (deny short-circuit / mask), citation enforcement (INV-009), and the
+	// insufficient-evidence path (INV-010). A typed error (LLM unavailable, policy
+	// denied) is propagated so the HTTP boundary can map it; the turn is NOT
+	// recorded in that case so a transient failure leaves no half-answered turn.
+	var answer *Answer
+	if s.gen != nil {
+		a, gerr := s.gen.Generate(ctx, GenerateInput{
+			ProjectID:            in.ProjectID,
+			QuestionID:           questionID,
+			Question:             in.Question,
+			SnapshotID:           in.SnapshotID,
+			Context:              assembled,
+			Conversation:         conv.Turns(),
+			InsufficientEvidence: insufficient,
+		})
+		if gerr != nil {
+			return SubmitQuestionResult{}, fmt.Errorf("query: generate answer: %w", gerr)
+		}
+		answer = &a
+	}
+
+	// Record the turn so subsequent follow-ups can resolve against it (FR-023). The
+	// answer text (when generated) is stored so a follow-up has both sides of the
+	// exchange in its short-term context.
+	turn := Turn{
 		Question:  in.Question,
 		Topic:     resolved.Topic,
 		CreatedAt: time.Now(),
-	})
+	}
+	if answer != nil {
+		turn.Answer = answer.Text
+	}
+	conv.AddTurn(turn)
 	if err := s.convs.Save(ctx, conv); err != nil {
 		return SubmitQuestionResult{}, fmt.Errorf("query: save conversation: %w", err)
 	}
@@ -273,6 +348,7 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 		Context:              assembled,
 		InsufficientEvidence: insufficient,
 		NeedsClarification:   resolved.NeedsClarification,
+		Answer:               answer,
 	}, nil
 }
 

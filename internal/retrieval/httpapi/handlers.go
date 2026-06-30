@@ -16,6 +16,7 @@ import (
 	"github.com/adverax/codeatlas/internal/platform/auth"
 	"github.com/adverax/codeatlas/internal/retrieval/assembly"
 	"github.com/adverax/codeatlas/internal/retrieval/embed"
+	"github.com/adverax/codeatlas/internal/retrieval/generation"
 	"github.com/adverax/codeatlas/internal/retrieval/query"
 )
 
@@ -51,6 +52,36 @@ type citationChunk struct {
 	Tokens     int     `json:"tokens"`
 }
 
+type citation struct {
+	ChunkID    string `json:"chunk_id"`
+	FilePath   string `json:"file_path"`
+	StartLine  int    `json:"start_line"`
+	EndLine    int    `json:"end_line"`
+	SymbolName string `json:"symbol_name,omitempty"`
+	Language   string `json:"language,omitempty"`
+	SnapshotID string `json:"snapshot_id"`
+	CommitHash string `json:"commit_hash"`
+}
+
+type fact struct {
+	Statement string     `json:"statement"`
+	Citations []citation `json:"citations"`
+}
+
+// answerBody is the generated, grounded answer (FR-006/FR-007). It is omitted from
+// the response when no generator is configured (read-path-only deployment).
+type answerBody struct {
+	Text                 string     `json:"text"`
+	Facts                []fact     `json:"facts"`
+	Reasoning            []string   `json:"reasoning"`
+	Assumptions          []string   `json:"assumptions"`
+	Citations            []citation `json:"citations"`
+	InsufficientEvidence bool       `json:"insufficient_evidence"`
+	Model                string     `json:"model,omitempty"`
+	TokenCount           int        `json:"token_count,omitempty"`
+	CostUSD              float64    `json:"cost_usd,omitempty"`
+}
+
 type submitQuestionResponse struct {
 	QuestionID           string          `json:"question_id"`
 	SessionID            string          `json:"session_id"`
@@ -61,6 +92,7 @@ type submitQuestionResponse struct {
 	MaxContextTokens     int             `json:"max_context_tokens"`
 	Truncated            bool            `json:"truncated"`
 	Context              []citationChunk `json:"context"`
+	Answer               *answerBody     `json:"answer,omitempty"`
 }
 
 type errorResponse struct {
@@ -111,6 +143,20 @@ func (h *handlers) submitQuestion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "upstream_unavailable", "embedding provider temporarily unavailable; please retry")
 			return
 		}
+		// The LLM provider (EXT-002) returned a 5xx / transient failure: surface 503
+		// llm_unavailable so the caller can retry; no answer was generated (AC-018).
+		var llmUnavail *generation.UnavailableError
+		if errors.As(err, &llmUnavail) {
+			writeError(w, http.StatusServiceUnavailable, "llm_unavailable", "the answer-generation provider is temporarily unavailable; please retry")
+			return
+		}
+		// The project's LLM data policy forbids external calls (deny_external_llm):
+		// the call was short-circuited (ADR-0017, AC-058); 503 llm_policy_denied.
+		var denied *generation.PolicyDeniedError
+		if errors.As(err, &denied) {
+			writeError(w, http.StatusServiceUnavailable, "llm_policy_denied", "external LLM calls are denied by this project's data policy")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "retrieval_failed", "retrieval failed")
 		return
 	}
@@ -133,7 +179,48 @@ func toResponse(res query.SubmitQuestionResult) submitQuestionResponse {
 		MaxContextTokens:     res.Context.MaxTokens,
 		Truncated:            res.Context.Truncated,
 		Context:              ctx,
+		Answer:               toAnswer(res.Answer),
 	}
+}
+
+// toAnswer maps the generated answer onto the response body, returning nil when no
+// generator is configured so the field is omitted.
+func toAnswer(a *query.Answer) *answerBody {
+	if a == nil {
+		return nil
+	}
+	facts := make([]fact, 0, len(a.Facts))
+	for _, f := range a.Facts {
+		facts = append(facts, fact{Statement: f.Statement, Citations: toCitations(f.Citations)})
+	}
+	return &answerBody{
+		Text:                 a.Text,
+		Facts:                facts,
+		Reasoning:            a.Reasoning,
+		Assumptions:          a.Assumptions,
+		Citations:            toCitations(a.Citations),
+		InsufficientEvidence: a.InsufficientEvidence,
+		Model:                a.Model,
+		TokenCount:           a.TokenCount,
+		CostUSD:              a.CostUSD,
+	}
+}
+
+func toCitations(in []query.Citation) []citation {
+	out := make([]citation, 0, len(in))
+	for _, c := range in {
+		out = append(out, citation{
+			ChunkID:    c.ChunkID,
+			FilePath:   c.FilePath,
+			StartLine:  c.StartLine,
+			EndLine:    c.EndLine,
+			SymbolName: c.SymbolName,
+			Language:   c.Language,
+			SnapshotID: c.SnapshotID,
+			CommitHash: c.CommitHash,
+		})
+	}
+	return out
 }
 
 func toCitation(c assembly.ContextChunk) citationChunk {

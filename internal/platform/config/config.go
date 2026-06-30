@@ -31,6 +31,7 @@ type Config struct {
 	Auth      AuthConfig      `yaml:"auth"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Search    SearchConfig    `yaml:"search"`
+	LLM       LLMConfig       `yaml:"llm"`
 	// WorkerPoolSize bounds the number of concurrent worker loops in the pool
 	// (NFR-008): how many IngestionJobs run concurrently across the process.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
@@ -157,6 +158,28 @@ type SearchConfig struct {
 	HybridIdentifierVectorWeight float64 `yaml:"hybrid_identifier_vector_weight"`
 }
 
+// LLMConfig configures the EXT-002 answer-generation provider (COMP-021, CARD-007).
+// When Endpoint is empty the answer generator is disabled and the retrieval read
+// path returns only the assembled context (no LLM call) — so the service runs in
+// development without an external LLM. Production sets Endpoint, Model and APIKey.
+// The APIKey is read from the environment and is never logged.
+type LLMConfig struct {
+	// Endpoint is the chat-completions API URL. Empty disables answer generation.
+	Endpoint string `yaml:"endpoint"`
+	// APIKey is the bearer token for the LLM API (optional; never logged).
+	APIKey string `yaml:"api_key"`
+	// Model is the LLM model identifier.
+	Model string `yaml:"model"`
+	// MaxTokens bounds the generated completion length.
+	MaxTokens int `yaml:"max_tokens"`
+	// Temperature controls sampling (0 = deterministic/grounded).
+	Temperature float64 `yaml:"temperature"`
+	// CallTimeout bounds a single EXT-002 attempt (NFR-002 budget).
+	CallTimeout time.Duration `yaml:"call_timeout"`
+	// MaxRetries is the number of additional attempts after a transient failure.
+	MaxRetries int `yaml:"max_retries"`
+}
+
 // Default returns a Config populated with sensible production-safe defaults.
 // DSN and Redis URL have no default and must be supplied via env or YAML.
 func Default() Config {
@@ -203,6 +226,13 @@ func Default() Config {
 		Search: SearchConfig{
 			HybridVectorWeight:           0.6,
 			HybridIdentifierVectorWeight: 0.3,
+		},
+		LLM: LLMConfig{
+			Model:       "gpt-4o-mini",
+			MaxTokens:   1024,
+			Temperature: 0,
+			CallTimeout: 10 * time.Second,
+			MaxRetries:  2,
 		},
 		WorkerPoolSize:        10,
 		WorkerFileConcurrency: 8,
@@ -267,6 +297,10 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 	setString(&cfg.Embedding.APIKey, getenv("CODEATLAS_EMBEDDING_API_KEY"))
 	setString(&cfg.Embedding.Model, getenv("CODEATLAS_EMBEDDING_MODEL"))
 
+	setString(&cfg.LLM.Endpoint, getenv("CODEATLAS_LLM_ENDPOINT"))
+	setString(&cfg.LLM.APIKey, getenv("CODEATLAS_LLM_API_KEY"))
+	setString(&cfg.LLM.Model, getenv("CODEATLAS_LLM_MODEL"))
+
 	for _, e := range []envDuration{
 		{"CODEATLAS_AUTH_TOKEN_TTL", &cfg.Auth.TokenTTL},
 		{"CODEATLAS_AUTH_CLOCK_SKEW", &cfg.Auth.ClockSkew},
@@ -282,6 +316,7 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_REDIS_WRITE_TIMEOUT", &cfg.Redis.WriteTimeout},
 		{"CODEATLAS_RELAY_POLL_INTERVAL", &cfg.Relay.PollInterval},
 		{"CODEATLAS_EMBEDDING_CALL_TIMEOUT", &cfg.Embedding.CallTimeout},
+		{"CODEATLAS_LLM_CALL_TIMEOUT", &cfg.LLM.CallTimeout},
 	} {
 		if err := setDuration(e.target, getenv(e.key)); err != nil {
 			return fmt.Errorf("env %s: %w", e.key, err)
@@ -309,6 +344,8 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_EMBEDDING_CONCURRENCY", &cfg.Embedding.Concurrency},
 		{"CODEATLAS_EMBEDDING_MAX_CONCURRENCY", &cfg.Embedding.MaxConcurrency},
 		{"CODEATLAS_EMBEDDING_MAX_RETRIES", &cfg.Embedding.MaxRetries},
+		{"CODEATLAS_LLM_MAX_TOKENS", &cfg.LLM.MaxTokens},
+		{"CODEATLAS_LLM_MAX_RETRIES", &cfg.LLM.MaxRetries},
 	} {
 		if err := setInt(e.target, getenv(e.key)); err != nil {
 			return fmt.Errorf("env %s: %w", e.key, err)

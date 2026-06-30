@@ -191,11 +191,15 @@ paths:
         conversational context within a session: pass `session_id` to continue a
         conversation so follow-up questions are resolved against prior turns
         (FR-023). Requires at least the `viewer` role on the project (FR-019).
-        The LLM answer itself is generated separately (CTX-003 generation,
-        CARD-007); this endpoint returns the assembled context and its citation
-        metadata. When the retrieved evidence is weak the response sets
-        `insufficient_evidence` (INV-010); a follow-up with no prior turn sets
-        `needs_clarification` (no module scope is assumed).
+        When an LLM provider is configured, the response also carries `answer`:
+        a grounded answer separated into Facts (each cited), Reasoning, and
+        Assumptions (FR-007). Every confident answer carries >=1 citation drawn
+        from the retrieved chunks (INV-009); when the retrieved evidence is weak
+        the response sets `insufficient_evidence` (INV-010) and the answer
+        explicitly states it cannot confirm rather than fabricating (FR-008). A
+        follow-up with no prior turn sets `needs_clarification` (no module scope
+        is assumed). Before any external LLM call the project's LLM data policy
+        is enforced (ADR-0017): `deny_external_llm` short-circuits the call.
       parameters:
         - $ref: '#/components/parameters/ProjectId'
       requestBody:
@@ -215,12 +219,16 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503':
           description: >
-            Transient upstream condition — one of:
+            Transient or policy condition — one of:
             (a) retrieval_timeout: the NFR-003 latency budget elapsed (or the client
-            deadline fired) before the vector search completed; or
+            deadline fired) before the vector search completed;
             (b) upstream_unavailable: the embedding provider (EXT-003) returned a 5xx
-            response, indicating a transient outage.
-            Both cases are retryable by the caller.
+            response, indicating a transient outage;
+            (c) llm_unavailable: the answer-generation provider (EXT-002) returned a
+            5xx / transient failure and no answer was generated (AC-018);
+            (d) llm_policy_denied: the project's LLM data policy is deny_external_llm,
+            so the external LLM call was short-circuited (ADR-0017, AC-058).
+            Cases (a)-(c) are retryable by the caller.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -377,6 +385,82 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ContextChunk'
+        answer:
+          $ref: '#/components/schemas/Answer'
+          description: >
+            The generated, grounded answer. Present only when an LLM provider is
+            configured; omitted on a retrieval-read-path-only deployment.
+    Answer:
+      type: object
+      required: [text, facts, reasoning, assumptions, citations, insufficient_evidence]
+      properties:
+        text:
+          type: string
+          description: Human-readable answer with distinct Facts / Reasoning / Assumptions sections (FR-007).
+        facts:
+          type: array
+          description: Claims directly evidenced by the indexed chunks; each carries >=1 citation (INV-009).
+          items:
+            $ref: '#/components/schemas/Fact'
+        reasoning:
+          type: array
+          description: Inferences drawn from the facts.
+          items:
+            type: string
+        assumptions:
+          type: array
+          description: Unconfirmed statements made under insufficient data (FR-007).
+          items:
+            type: string
+        citations:
+          type: array
+          description: De-duplicated union of every fact's citations (FR-006/FR-025). Empty when insufficient_evidence is true.
+          items:
+            $ref: '#/components/schemas/Citation'
+        insufficient_evidence:
+          type: boolean
+          description: INV-010 — the answer states evidence is insufficient; no fabrication.
+        model:
+          type: string
+          description: LLM model identifier (telemetry).
+        token_count:
+          type: integer
+          description: Prompt+completion tokens consumed (telemetry, AC-072).
+        cost_usd:
+          type: number
+          format: double
+          description: Estimated call cost in USD (telemetry, AC-072).
+    Fact:
+      type: object
+      required: [statement, citations]
+      properties:
+        statement:
+          type: string
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+    Citation:
+      type: object
+      required: [chunk_id, file_path, start_line, end_line, snapshot_id, commit_hash]
+      description: COMP-023 citation record grounding a claim in a retrieved chunk (FR-006/FR-025).
+      properties:
+        chunk_id:
+          type: string
+        file_path:
+          type: string
+        start_line:
+          type: integer
+        end_line:
+          type: integer
+        symbol_name:
+          type: string
+        language:
+          type: string
+        snapshot_id:
+          type: string
+        commit_hash:
+          type: string
     ContextChunk:
       type: object
       required: [chunk_id, file_path, start_line, end_line, snapshot_id, score]
