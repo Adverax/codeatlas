@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/adverax/codeatlas/internal/agentmemory/memory"
@@ -46,7 +47,8 @@ type Command struct {
 	ChunkIDs []string
 	// ExternalRefs are optional non-chunk citations (e.g. an external doc URL).
 	ExternalRefs []string
-	// MinConfidence overrides the persistence gate; blank uses the domain default.
+	// MinConfidence may RAISE the persistence gate; it is clamped so it can never
+	// lower the gate below the domain default (INV-012). Blank uses the default.
 	MinConfidence string
 }
 
@@ -125,15 +127,18 @@ func (s *Service) StoreAgentMemory(ctx context.Context, cmd Command) (Result, er
 		return Result{}, err
 	}
 
-	// Step 2: confirm citations reference real chunks (INV-011). External-only
-	// citations are kept as-is; chunk citations must exist.
+	// Step 2: confirm citations reference real chunks (INV-011). Chunk citations
+	// are kept only when the validator confirms the chunk exists; external refs are
+	// retained as additional provenance but never satisfy the invariant on their own.
 	confirmed, err := s.confirmCitations(ctx, cmd.ProjectID, rawCitations)
 	if err != nil {
 		return Result{}, err
 	}
-	if len(confirmed) == 0 {
-		// Citations were supplied but none reference an existing chunk: an
-		// unconfirmed inference. Not persisted (AC-066).
+	if !hasChunkCitation(confirmed) {
+		// No surviving citation references an existing chunk — none supplied, the
+		// referenced chunks do not exist, or only external refs were given: an
+		// unconfirmed inference. External-only provenance never satisfies INV-011.
+		// Not persisted (AC-066).
 		return Result{}, memory.ErrNoCitation
 	}
 
@@ -166,9 +171,12 @@ func (s *Service) StoreAgentMemory(ctx context.Context, cmd Command) (Result, er
 	return Result{Entry: stored, Created: created, Event: evt}, nil
 }
 
-// confirmCitations keeps external-only citations and the chunk citations whose
-// chunk id exists for the project. The returned slice may be shorter than the
-// input (unconfirmed chunk references dropped).
+// confirmCitations keeps the chunk citations whose chunk id exists for the
+// project (validated by the CitationValidator) and retains external-only
+// citations as additional provenance. The returned slice may be shorter than the
+// input (unconfirmed chunk references are dropped). Callers must still require at
+// least one CONFIRMED chunk citation (hasChunkCitation) — external-only
+// provenance alone does NOT satisfy INV-011.
 func (s *Service) confirmCitations(ctx context.Context, projectID string, cits []memory.SourceCitation) ([]memory.SourceCitation, error) {
 	chunkIDs := make([]string, 0, len(cits))
 	for _, c := range cits {
@@ -194,10 +202,23 @@ func (s *Service) confirmCitations(ctx context.Context, projectID string, cits [
 			}
 			continue
 		}
-		// External-only citation: kept (chunk validator does not apply).
+		// External-only citation: retained as additional provenance (it does not
+		// count toward the INV-011 confirmed-chunk minimum).
 		confirmed = append(confirmed, c)
 	}
 	return confirmed, nil
+}
+
+// hasChunkCitation reports whether at least one citation references a chunk.
+// Within a confirmed citation set this means a validator-confirmed chunk;
+// external-only citations do not count toward the INV-011 minimum.
+func hasChunkCitation(cits []memory.SourceCitation) bool {
+	for _, c := range cits {
+		if strings.TrimSpace(c.ChunkID) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func buildCitations(chunkIDs, externalRefs []string) []memory.SourceCitation {

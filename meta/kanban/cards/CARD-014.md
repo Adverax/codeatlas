@@ -113,3 +113,14 @@ Gates: `go build ./...` OK; `go vet ./...` OK; `go vet -tags=integration
 ./internal/agentmemory/...` OK; `go test ./...` OK; `go test -race
 ./internal/agentmemory/...` OK; `make archcheck` OK (0 cross-context violations).
 Integration tests are `//go:build integration` + skip without CODEATLAS_DB_DSN.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/agentmemory/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 6.0** — CRITICAL: external-ref-only citation bypassed chunk verification → persisted unverified memory (INV-011/AC-066). 2 important: caller MinConfidence could lower the gate (INV-012); no production wiring. → fix.
+- **Review 2/3 — 9.0** — CRITICAL resolved at BOTH layers (domain constructor requires a ChunkID-bearing citation; service requires ≥1 validator-CONFIRMED chunk after dropping unconfirmed — external-only + non-existent-chunk rejected). Confidence floor clamped; context constructed live at composition root; type-on-conflict + un-stale fixed.
+- **Severity gate:** 9.0 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-065/066/067/068 + INV-011/012 property tests green; FR-023 short-term context (TestConversation_*) from CARD-006.
+- **Deferred (documented follow-ups, need CTX-003/CTX-002 seams):** agent-loop store-trigger; retrieval "Known facts" prepend in CTX-003; prune→MarkCitationsStale hook. Tracked as backlog.

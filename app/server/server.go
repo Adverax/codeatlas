@@ -15,6 +15,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	agentmemoryapi "github.com/adverax/codeatlas/internal/agentmemory/api"
+	agentmemoryservice "github.com/adverax/codeatlas/internal/agentmemory/service"
+	agentmemorystore "github.com/adverax/codeatlas/internal/agentmemory/store"
 	"github.com/adverax/codeatlas/internal/observability/collector"
 	"github.com/adverax/codeatlas/internal/observability/metrics"
 	"github.com/adverax/codeatlas/internal/platform/auth"
@@ -131,6 +134,28 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			return rerr
 		}
 		retrievalhttp.Mount(protected, retrievalSvc)
+
+		// CTX-004 Agent Memory (FR-022, INV-011/INV-012). Construct the pgx-backed
+		// store and the agent-memory Service at the composition root so the bounded
+		// context is LIVE with the real pool (not dead code). The same store also
+		// implements api.RetrievalPort (QueryMemories) — exposed here so CTX-003 can
+		// prepend a project's confirmed "Known facts" before context assembly.
+		//
+		// Remaining cross-context wiring is a deliberate follow-up (see CARD-014
+		// notes), because it depends on CTX-003/CTX-002 integration points that do
+		// not exist yet:
+		//   - the agent-loop store-trigger: when CTX-003 (CTX-003 query loop) decides
+		//     a confirmed fact should persist, it calls agentMemSvc.StoreAgentMemory;
+		//   - the prune hook: when CTX-002 snapshot retention prunes chunks, it calls
+		//     agentMemStore.MarkCitationsStale to mark dependent citations stale;
+		//   - prepending agentMemRetrieval results as "Known facts" in CTX-003
+		//     context assembly.
+		agentMemStore := agentmemorystore.New(pool)
+		agentMemSvc := agentmemoryservice.New(agentMemStore, agentMemStore, agentmemoryservice.WithLogger(logger))
+		var agentMemRetrieval agentmemoryapi.RetrievalPort = agentMemStore
+		logger.Info("agent memory context live (CTX-004)",
+			slog.Bool("store_ready", agentMemSvc != nil),
+			slog.Bool("retrieval_port_ready", agentMemRetrieval != nil))
 	} else {
 		logger.Warn("auth gateway disabled: no signing key configured; protected routes are not mounted")
 	}

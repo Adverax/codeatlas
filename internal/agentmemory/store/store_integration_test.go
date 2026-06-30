@@ -142,6 +142,102 @@ func TestIntegration_AgentMemory_RejectsUnknownChunk(t *testing.T) {
 	}
 }
 
+// Re-storing identical content+source with a DIFFERENT memory_type updates the
+// type in the DB so it agrees with the returned entry (latest store wins): the
+// idempotency key excludes memory_type, so the conflict path must refresh it.
+func TestIntegration_AgentMemory_ReStoreUpdatesMemoryType(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+	svc := service.New(s, s)
+
+	projectID := uuid.NewString()
+	chunkID := seedChunk(t, ctx, pool, projectID)
+	base := service.Command{
+		ProjectID:  projectID,
+		Content:    "the same confirmed fact",
+		Confidence: string(memory.ConfidenceHigh),
+		ChunkIDs:   []string{chunkID},
+	}
+
+	first := base
+	first.Type = string(memory.TypeArchitectureDecision)
+	if _, err := svc.StoreAgentMemory(ctx, first); err != nil {
+		t.Fatalf("first store: %v", err)
+	}
+
+	second := base
+	second.Type = string(memory.TypeBusinessRule) // same content+source, new type
+	res, err := svc.StoreAgentMemory(ctx, second)
+	if err != nil {
+		t.Fatalf("second store: %v", err)
+	}
+	if res.Created {
+		t.Fatal("re-store must be idempotent (AC-067)")
+	}
+	if res.Entry.Type() != memory.TypeBusinessRule {
+		t.Fatalf("returned type = %q, want business_rule", res.Entry.Type())
+	}
+
+	got, err := s.QueryMemories(ctx, api.Query{ProjectID: projectID})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected exactly 1 entry, got %d", len(got))
+	}
+	if got[0].Type() != memory.TypeBusinessRule {
+		t.Fatalf("persisted memory_type = %q, want business_rule (DB must match returned entry)", got[0].Type())
+	}
+}
+
+// A confirmed re-store un-stales a previously-stale citation: after a chunk is
+// pruned (citation marked stale) and then re-ingested + the fact re-stored, the
+// citation must be live again (COMP-026).
+func TestIntegration_AgentMemory_ReStoreUnStalesCitation(t *testing.T) {
+	pool, ctx := connectDB(t)
+	s := store.New(pool)
+	svc := service.New(s, s)
+
+	projectID := uuid.NewString()
+	chunkID := seedChunk(t, ctx, pool, projectID)
+	cmd := service.Command{
+		ProjectID:  projectID,
+		Type:       string(memory.TypeConvention),
+		Content:    "package layout follows the standard layout",
+		Confidence: string(memory.ConfidenceHigh),
+		ChunkIDs:   []string{chunkID},
+	}
+	if _, err := svc.StoreAgentMemory(ctx, cmd); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+
+	if _, err := s.MarkCitationsStale(ctx, []string{chunkID}); err != nil {
+		t.Fatalf("mark stale: %v", err)
+	}
+	got, err := s.QueryMemories(ctx, api.Query{ProjectID: projectID})
+	if err != nil {
+		t.Fatalf("query after stale: %v", err)
+	}
+	if len(got) != 1 || got[0].HasFreshCitation() {
+		t.Fatalf("citation should be stale after prune")
+	}
+
+	// Re-store the same fact (chunk re-ingested): the citation must be un-staled.
+	if _, err := svc.StoreAgentMemory(ctx, cmd); err != nil {
+		t.Fatalf("re-store: %v", err)
+	}
+	got, err = s.QueryMemories(ctx, api.Query{ProjectID: projectID})
+	if err != nil {
+		t.Fatalf("query after re-store: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	if !got[0].HasFreshCitation() {
+		t.Fatal("citation should be live again after a confirmed re-store")
+	}
+}
+
 // Pruning a chunk marks its citations stale but retains the memory entry (COMP-026).
 func TestIntegration_AgentMemory_MarkCitationsStale(t *testing.T) {
 	pool, ctx := connectDB(t)

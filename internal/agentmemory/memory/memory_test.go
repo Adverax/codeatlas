@@ -31,8 +31,11 @@ func TestNew_Validation(t *testing.T) {
 		{"no citation", func(p *Params) { p.Citations = nil }, ErrNoCitation},
 		{"empty citation", func(p *Params) { p.Citations = []SourceCitation{{}} }, ErrNoCitation},
 		{"below threshold", func(p *Params) { p.Confidence = ConfidenceLow }, ErrBelowConfidenceThreshold},
-		{"external citation accepted", func(p *Params) {
+		{"external-only citation rejected", func(p *Params) {
 			p.Citations = []SourceCitation{{ExternalRef: "https://adr/0008"}}
+		}, ErrNoCitation},
+		{"chunk plus external accepted", func(p *Params) {
+			p.Citations = []SourceCitation{{ChunkID: "chunk-1"}, {ExternalRef: "https://adr/0008"}}
 		}, nil},
 	}
 	for _, tt := range tests {
@@ -83,28 +86,65 @@ func TestNew_IdempotencyKeyStableAcrossCitationOrder(t *testing.T) {
 }
 
 // Property test for INV-011: New persists an entry IFF at least one source
-// citation is present; with no present citation it always rejects (ErrNoCitation)
-// regardless of the other fields.
-func TestProperty_INV011_RequiresSourceCitation(t *testing.T) {
-	f := func(content, chunkID string, withCitation bool) bool {
+// citation references an indexed CHUNK. With no chunk citation — none at all, or
+// an external-only reference — it always rejects (ErrNoCitation) regardless of the
+// other fields. An external ref alongside a chunk is allowed (additional provenance).
+func TestProperty_INV011_RequiresChunkCitation(t *testing.T) {
+	f := func(content, chunkID, externalRef string, withChunk, withExternal bool) bool {
 		p := Params{
 			ProjectID:  "proj",
 			Type:       TypeArchitectureDecision,
 			Content:    "x-" + content, // guarantee non-blank content
 			Confidence: ConfidenceHigh,
 		}
-		if withCitation && strings.TrimSpace(chunkID) != "" {
-			p.Citations = []SourceCitation{{ChunkID: chunkID}}
+		var cits []SourceCitation
+		hasChunk := withChunk && strings.TrimSpace(chunkID) != ""
+		if hasChunk {
+			cits = append(cits, SourceCitation{ChunkID: chunkID})
 		}
+		if withExternal && strings.TrimSpace(externalRef) != "" {
+			cits = append(cits, SourceCitation{ExternalRef: externalRef})
+		}
+		p.Citations = cits
 		_, err := New(p)
-		hasPresentCitation := withCitation && strings.TrimSpace(chunkID) != ""
-		if hasPresentCitation {
+		if hasChunk {
+			// A present chunk citation satisfies INV-011 (external ref, if any, kept).
 			return err == nil
 		}
+		// No chunk citation (absent, or external-only): INV-011 rejects.
 		return errors.Is(err, ErrNoCitation)
 	}
 	if err := quick.Check(f, &quick.Config{MaxCount: 1000}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// INV-012: a caller-supplied MinConfidence may RAISE the persistence gate but can
+// never lower it below DefaultMinConfidence. A below-default floor does not admit
+// a below-default-confidence entry.
+func TestNew_MinConfidenceCannotLowerGate(t *testing.T) {
+	// Attempt to lower the gate to "low" so a low-confidence entry would pass.
+	low := validParams()
+	low.Confidence = ConfidenceLow
+	low.MinConfidence = ConfidenceLow
+	if _, err := New(low); !errors.Is(err, ErrBelowConfidenceThreshold) {
+		t.Fatalf("err = %v, want ErrBelowConfidenceThreshold (floor must not be lowerable)", err)
+	}
+
+	// Raising the bar above the default IS honoured.
+	raised := validParams()
+	raised.Confidence = ConfidenceMedium
+	raised.MinConfidence = ConfidenceHigh
+	if _, err := New(raised); !errors.Is(err, ErrBelowConfidenceThreshold) {
+		t.Fatalf("err = %v, want ErrBelowConfidenceThreshold when raising min to high", err)
+	}
+
+	// At/above the default floor is accepted.
+	ok := validParams()
+	ok.Confidence = ConfidenceMedium
+	ok.MinConfidence = ConfidenceLow // clamped up to the default floor
+	if _, err := New(ok); err != nil {
+		t.Fatalf("medium confidence at the default floor should be accepted; got %v", err)
 	}
 }
 

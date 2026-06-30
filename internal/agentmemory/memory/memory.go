@@ -9,7 +9,8 @@
 // constructor:
 //
 //   - INV-011: an Entry is NEVER persisted without at least one source citation
-//     (a reference to an indexed chunk). New rejects an entry with no citation.
+//     that references an indexed CHUNK. New rejects an entry whose citations are
+//     absent or external-only; an ExternalRef is additional provenance only.
 //   - INV-012: an Entry must carry a valid memory_type, non-empty content, at
 //     least one source citation, and a confidence at or above the persistence
 //     threshold. Entries below the confidence threshold are not auto-persisted —
@@ -17,7 +18,8 @@
 //
 // The citation cross-check (does the referenced chunk actually exist?) is an
 // infrastructure concern performed by the service against the store before New is
-// called with the confirmed citation set; the aggregate only guarantees presence.
+// called with the confirmed citation set; the aggregate only guarantees the
+// presence of a chunk reference.
 package memory
 
 import (
@@ -165,7 +167,9 @@ type Params struct {
 	// (INV-011). Callers pass only citations whose chunks have been verified to
 	// exist (the service filters before calling New).
 	Citations []SourceCitation
-	// MinConfidence overrides the persistence gate; blank uses DefaultMinConfidence.
+	// MinConfidence may RAISE the persistence gate above DefaultMinConfidence; a
+	// blank or below-default value is clamped to DefaultMinConfidence — the gate is
+	// never lowered (INV-012).
 	MinConfidence Confidence
 	// Now stamps created_at/updated_at; zero uses time.Now (UTC).
 	Now time.Time
@@ -192,19 +196,30 @@ func New(p Params) (Entry, error) {
 	}
 
 	present := make([]SourceCitation, 0, len(p.Citations))
+	hasChunk := false
 	for _, c := range p.Citations {
 		if c.isPresent() {
 			c.ChunkID = strings.TrimSpace(c.ChunkID)
 			c.ExternalRef = strings.TrimSpace(c.ExternalRef)
 			present = append(present, c)
+			if c.ChunkID != "" {
+				hasChunk = true
+			}
 		}
 	}
-	if len(present) == 0 {
+	// INV-011: at least one citation must reference an indexed CHUNK. A citation
+	// that carries only an ExternalRef is additional provenance, never sufficient
+	// on its own (the service additionally confirms the chunk actually exists).
+	if !hasChunk {
 		return Entry{}, ErrNoCitation
 	}
 
+	// INV-012: a caller may RAISE the persistence gate but never lower it below
+	// DefaultMinConfidence. An untrusted caller must not be able to admit
+	// low-confidence reasoning by passing a weaker MinConfidence; a blank or
+	// below-default value is clamped up to the floor.
 	min := p.MinConfidence
-	if !min.Valid() {
+	if !min.Valid() || min.score() < DefaultMinConfidence.score() {
 		min = DefaultMinConfidence
 	}
 	if !p.Confidence.MeetsThreshold(min) {

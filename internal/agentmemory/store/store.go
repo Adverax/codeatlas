@@ -80,9 +80,11 @@ func (s *Store) ExistingChunks(ctx context.Context, projectID string, chunkIDs [
 }
 
 // Upsert idempotently persists an entry. On conflict with an existing
-// (project_id, content_hash, source_key) row it refreshes updated_at (and the
-// confidence) and reports created=false (AC-067) — no duplicate row is created.
-// Citations are (re)inserted idempotently in the same transaction.
+// (project_id, content_hash, source_key) row it refreshes updated_at, confidence
+// and memory_type (latest store wins, so the DB agrees with the returned Entry)
+// and reports created=false (AC-067) — no duplicate row is created. Citations are
+// (re)inserted in the same transaction and any previously-stale citation that is
+// re-confirmed by this store is un-staled.
 func (s *Store) Upsert(ctx context.Context, e memory.Entry) (memory.Entry, bool, error) {
 	id := e.ID()
 	if id == "" {
@@ -102,7 +104,9 @@ INSERT INTO agent_memory
     (id, project_id, memory_type, content, confidence, content_hash, source_key)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (project_id, content_hash, source_key)
-    DO UPDATE SET updated_at = now(), confidence = EXCLUDED.confidence
+    DO UPDATE SET updated_at = now(),
+                  confidence = EXCLUDED.confidence,
+                  memory_type = EXCLUDED.memory_type
 RETURNING id::text, created_at, updated_at, (xmax = 0) AS inserted`,
 			id, e.ProjectID(), string(e.Type()), e.Content(), string(e.Confidence()),
 			e.ContentHash(), e.SourceKey(),
@@ -117,7 +121,7 @@ RETURNING id::text, created_at, updated_at, (xmax = 0) AS inserted`,
 			if _, cerr := tx.Exec(ctx, `
 INSERT INTO agent_memory_citations (memory_id, chunk_id, stale)
 VALUES ($1, $2, false)
-ON CONFLICT (memory_id, chunk_id) DO NOTHING`, storedID, c.ChunkID); cerr != nil {
+ON CONFLICT (memory_id, chunk_id) DO UPDATE SET stale = false`, storedID, c.ChunkID); cerr != nil {
 				return fmt.Errorf("store: insert citation: %w", cerr)
 			}
 		}
