@@ -193,6 +193,10 @@ func buildRetrievalService(cfg config.Config, pool *pgxpool.Pool, logger *slog.L
 
 	engine, err := search.NewEngine(embedder, search.NewPgVectorStore(pool), search.Options{
 		Timeout: cfg.DB.QueryTimeout,
+		Hybrid: search.HybridConfig{
+			VectorWeight:           cfg.Search.HybridVectorWeight,
+			IdentifierVectorWeight: cfg.Search.HybridIdentifierVectorWeight,
+		},
 	})
 	if err != nil {
 		return nil, err

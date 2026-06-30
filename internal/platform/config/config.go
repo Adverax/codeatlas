@@ -30,6 +30,7 @@ type Config struct {
 	Relay     RelayConfig     `yaml:"relay"`
 	Auth      AuthConfig      `yaml:"auth"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
+	Search    SearchConfig    `yaml:"search"`
 	// WorkerPoolSize bounds the number of concurrent worker loops in the pool
 	// (NFR-008): how many IngestionJobs run concurrently across the process.
 	WorkerPoolSize int `yaml:"worker_pool_size"`
@@ -144,6 +145,18 @@ type EmbeddingConfig struct {
 	MaxRetries int `yaml:"max_retries"`
 }
 
+// SearchConfig tunes the CTX-003 hybrid search scoring (FR-011, ADR-0013). The
+// weights configure the α in final_score = α·vector + (1−α)·keyword. Both must be
+// in (0,1]; an out-of-range value falls back to the engine default.
+type SearchConfig struct {
+	// HybridVectorWeight is the default α (vector weight) for natural-language
+	// questions. Defaults to 0.6 (ADR-0013).
+	HybridVectorWeight float64 `yaml:"hybrid_vector_weight"`
+	// HybridIdentifierVectorWeight is α for exact-identifier queries; lower so the
+	// keyword weight (1−α) exceeds the default 0.4 (AC-032). Defaults to 0.3.
+	HybridIdentifierVectorWeight float64 `yaml:"hybrid_identifier_vector_weight"`
+}
+
 // Default returns a Config populated with sensible production-safe defaults.
 // DSN and Redis URL have no default and must be supplied via env or YAML.
 func Default() Config {
@@ -186,6 +199,10 @@ func Default() Config {
 			MaxConcurrency: 8,
 			CallTimeout:    30 * time.Second,
 			MaxRetries:     3,
+		},
+		Search: SearchConfig{
+			HybridVectorWeight:           0.6,
+			HybridIdentifierVectorWeight: 0.3,
 		},
 		WorkerPoolSize:        10,
 		WorkerFileConcurrency: 8,
@@ -271,6 +288,15 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		}
 	}
 
+	for _, e := range []envFloat{
+		{"CODEATLAS_SEARCH_HYBRID_VECTOR_WEIGHT", &cfg.Search.HybridVectorWeight},
+		{"CODEATLAS_SEARCH_HYBRID_IDENTIFIER_VECTOR_WEIGHT", &cfg.Search.HybridIdentifierVectorWeight},
+	} {
+		if err := setFloat(e.target, getenv(e.key)); err != nil {
+			return fmt.Errorf("env %s: %w", e.key, err)
+		}
+	}
+
 	for _, e := range []envInt{
 		{"CODEATLAS_DB_MAX_CONNS", &cfg.DB.MaxConns},
 		{"CODEATLAS_DB_MIN_CONNS", &cfg.DB.MinConns},
@@ -299,6 +325,11 @@ type envDuration struct {
 type envInt struct {
 	key    string
 	target *int
+}
+
+type envFloat struct {
+	key    string
+	target *float64
 }
 
 // Validate enforces the resilience invariants: required connection strings are
@@ -408,5 +439,17 @@ func setInt(target *int, v string) error {
 		return fmt.Errorf("invalid integer %q: %w", v, err)
 	}
 	*target = n
+	return nil
+}
+
+func setFloat(target *float64, v string) error {
+	if v == "" {
+		return nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return fmt.Errorf("invalid float %q: %w", v, err)
+	}
+	*target = f
 	return nil
 }

@@ -74,4 +74,60 @@ The combined result set must be returned in score order. The retrieval p95 laten
 
 ## Worktree notes
 
-—
+### CARD-008 implementation (hybrid search: FTS + pgvector HNSW)
+
+**Keyword side (Postgres FTS).** Migration `0007_chunks_fts` (up/down, reversible)
+adds a STORED GENERATED `tsvector` column `content_tsv` to the CTX-002-owned
+`ingestion_chunks` table (shared schema, ADR-0007) over
+`setweight(symbol_name,'A') || setweight(content,'B')` using the IMMUTABLE 2-arg
+`to_tsvector('english', …)`, plus a GIN index `idx_ingestion_chunks_content_tsv`.
+Adding a STORED generated column auto-backfills every existing row during the
+ALTER and recomputes on every future insert/update (no trigger, NFR-006 preserved).
+Down drops the index then the column. Verified reversible against real pgvector
+(down removes column+index; up re-adds, `is_generated = ALWAYS`).
+Identifier-aware tokenisation: the default parser splits `_` and lower-cases, so
+`ledger_entries`/`user_accounts` index as the same lexemes a query produces, and
+camelCase/PascalCase/SCREAMING_SNAKE tokens match exactly (FR-011, AC-031/AC-032).
+
+**Hybrid query (one SQL round-trip, ADR-0013).** `PgVectorStore.SearchByVector`
+now dispatches: when `VectorQuery.QueryText` is set it runs `hybridSQL` — a single
+statement with a `vec` CTE (HNSW cosine ANN, `ORDER BY embedding <=> $vec LIMIT k`)
+and a `kw` CTE (GIN `content_tsv @@ websearch_to_tsquery`, `ts_rank_cd(...,32)`
+normalised to [0,1)), FULL OUTER JOINed on chunk id and ranked by
+`α·vector_score + (1−α)·keyword_score`. Empty `QueryText` keeps the legacy
+vector-only path (backward compatible — existing CARD-006 integration tests
+unchanged). Preserves project_id + active-snapshot scoping and the strict-order
+iterative_scan filtered-ANN recall from CARD-006. Verified both index types are
+used via `EXPLAIN` (GIN bitmap index scan + HNSW index scan).
+
+**Configurable weights / identifier precision.** `HybridConfig` (default α=0.6;
+identifier α=0.3 ⇒ keyword weight 0.7 > 0.4). `isIdentifierQuery` detects a single
+whitespace-free identifier token and lowers α so a strong keyword match surfaces
+the right chunk even at low vector similarity (AC-032). Weights are configurable
+per deployment via new additive `config.SearchConfig`
+(`CODEATLAS_SEARCH_HYBRID_VECTOR_WEIGHT`,
+`CODEATLAS_SEARCH_HYBRID_IDENTIFIER_VECTOR_WEIGHT`), wired in `app/server`.
+
+**Engine interface kept stable for CARD-007.** `Engine.Retrieve(ctx, Request)`
+signature and the `query.Retriever` seam are unchanged; the keyword side, weighting
+and identifier detection live INSIDE the engine/store. Changes confined to
+`internal/retrieval/search/**`, the FTS migration, additive `config`, and one
+additive line in `app/server/server.go`. No edits to
+`internal/retrieval/query/service.go` or `internal/retrieval/httpapi` (CARD-007).
+AC-033 (empty-question → 400 `empty_question`) is httpapi-layer behaviour owned by
+CARD-007 and intentionally not implemented here.
+
+**Tests.** Unit (infra-free): `TestCombineScores_Weighting` (weighting +
+normalisation + convexity), `TestIsIdentifierQuery`,
+`TestRetrieval_IdentifierQueryIncreasesKeywordWeight` (AC-032),
+`TestRetrieval_KeywordSearchFindsExactFunctionName` (AC-031, fake hybrid store).
+Integration (`integration` tag, skips without `CODEATLAS_DB_DSN`):
+`TestRetrieval_VectorSearchFindsSemanticallyRelatedChunks` (AC-030),
+`TestRetrieval_KeywordSearchFindsExactFunctionName_Postgres` (AC-031 vs real FTS),
+`TestRetrieval_IdentifierTokenisation`, `TestHybridSearch_UsesBothIndexes`
+(EXPLAIN proves GIN + HNSW), `TestHybridRetrieval_p95LatencyWithin1s` (AC-079/NFR-003;
+measured p95 ≈ 19 ms over 5000 chunks).
+
+**Gates:** `go build ./...` (+ `-tags=integration`), `go vet ./...`, `go test ./...`
+(`-race` on search), `make archcheck` all green; full integration suite green
+against pgvector/pgvector:pg16.

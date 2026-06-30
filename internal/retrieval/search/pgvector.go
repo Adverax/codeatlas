@@ -12,11 +12,19 @@ import (
 
 // PgVectorStore is the ADR-0007 shared_db read model: it reads the chunk and
 // embedding TABLES that CTX-002 owns (ingestion_chunks, ingestion_chunk_members,
-// ingestion_snapshots) directly via SQL, satisfying VectorStore. It never imports
-// CTX-002's Go packages (NFR-007) and never writes these tables.
+// ingestion_snapshots) directly via SQL, satisfying VectorStore. It runs hybrid
+// retrieval (pgvector HNSW ANN + PostgreSQL FTS/GIN keyword) in a single SQL
+// round-trip (ADR-0013). It never imports CTX-002's Go packages (NFR-007) and
+// never writes these tables.
 type PgVectorStore struct {
 	pool *pgxpool.Pool
 }
+
+// ftsConfig is the PostgreSQL text-search configuration used for BOTH the indexed
+// tsvector column (migration 0007) and the query parse below. It MUST match the
+// regconfig used in 0007_chunks_fts.up.sql so query lexemes line up with indexed
+// lexemes.
+const ftsConfig = "english"
 
 // NewPgVectorStore builds the pgvector read model over the shared pool.
 func NewPgVectorStore(pool *pgxpool.Pool) *PgVectorStore { return &PgVectorStore{pool: pool} }
@@ -51,10 +59,79 @@ WHERE c.project_id = $1
 ORDER BY c.embedding <=> $3::vector
 LIMIT $4`
 
-// SearchByVector runs the HNSW cosine ANN query (ADR-0013). pgvector's <=> is the
-// cosine distance operator; ordering by it ascending yields nearest-first, and the
-// HNSW index on (embedding vector_cosine_ops) serves the ORDER BY ... LIMIT in a
-// single round-trip (ADR-0007, NFR-003). Similarity is reported as 1 - distance.
+// hybridSQL runs the ADR-0013 single-round-trip hybrid query. It evaluates the
+// vector ANN branch (vec) and the FTS keyword branch (kw) INDEPENDENTLY against the
+// active snapshot — each branch keeps its own ORDER BY ... LIMIT so the planner can
+// use the HNSW index for vec and the GIN index for kw — then FULL OUTER JOINs them
+// on chunk id and ranks by the weighted combination.
+//
+// Score normalisation (so the two signals are comparable, FR-011):
+//   - vector_score = GREATEST(0, 1 − cosine_distance) ∈ [0,1]
+//   - keyword_score = ts_rank_cd(tsv, query, 32) ∈ [0,1): flag 32 divides the rank
+//     by (rank+1), bounding the otherwise-unbounded ts_rank into [0,1).
+//
+// final_score = $6·vector_score + (1−$6)·keyword_score, mirroring combineScores in
+// search.go. websearch_to_tsquery safely parses arbitrary user text (no injection,
+// no syntax errors) and yields an EMPTY query for all-stopword/empty input, in
+// which case the kw branch returns nothing and the result degrades to vector-only.
+//
+// Params: $1 project_id, $2 snapshot_id ('' = active), $3 query vector,
+// $4 topK, $5 query text, $6 vector weight α.
+const hybridSQL = `
+WITH active AS (
+    SELECT s.id AS snapshot_id, s.job_id, s.commit_hash
+    FROM ingestion_snapshots s
+    WHERE s.project_id = $1
+      AND ($2 = '' OR s.id = $2::uuid)
+    ORDER BY s.created_at DESC
+    LIMIT 1
+),
+vec AS (
+    SELECT c.id, GREATEST(0, 1 - (c.embedding <=> $3::vector))::float8 AS vscore
+    FROM active a
+    JOIN ingestion_chunk_members m ON m.job_id = a.job_id
+    JOIN ingestion_chunks c        ON c.id = m.chunk_id
+    WHERE c.project_id = $1
+    ORDER BY c.embedding <=> $3::vector
+    LIMIT $4
+),
+kw AS (
+    SELECT c.id, ts_rank_cd(c.content_tsv, q.query, 32)::float8 AS kscore
+    FROM active a
+    JOIN ingestion_chunk_members m ON m.job_id = a.job_id
+    JOIN ingestion_chunks c        ON c.id = m.chunk_id
+    CROSS JOIN websearch_to_tsquery('` + ftsConfig + `', $5) AS q(query)
+    WHERE c.project_id = $1
+      AND c.content_tsv @@ q.query
+    ORDER BY kscore DESC
+    LIMIT $4
+),
+combined AS (
+    SELECT COALESCE(v.id, k.id) AS id,
+           COALESCE(v.vscore, 0) AS vscore,
+           COALESCE(k.kscore, 0) AS kscore
+    FROM vec v
+    FULL OUTER JOIN kw k ON k.id = v.id
+)
+SELECT c.id, c.file_path, c.start_line, c.end_line, c.symbol_name,
+       c.language, c.chunk_type, c.content,
+       a.snapshot_id::text, a.commit_hash,
+       cb.vscore,
+       cb.kscore,
+       ($6::float8 * cb.vscore + (1 - $6::float8) * cb.kscore) AS score
+FROM combined cb
+JOIN ingestion_chunks c ON c.id = cb.id
+CROSS JOIN active a
+ORDER BY score DESC
+LIMIT $4`
+
+// SearchByVector runs hybrid retrieval (ADR-0013) when q.QueryText is set and the
+// legacy vector-only HNSW ANN otherwise. pgvector's <=> is the cosine distance
+// operator; ordering by it ascending yields nearest-first, and the HNSW index on
+// (embedding vector_cosine_ops) serves the ORDER BY ... LIMIT in a single
+// round-trip (ADR-0007, NFR-003). The hybrid path additionally runs a GIN/FTS
+// keyword match and combines both signals in the SAME round-trip (see hybridSQL).
+// Vector similarity is reported as 1 - distance.
 //
 // Filtered-ANN recall: the HNSW index is global (no project predicate), so a
 // project that is a small slice of the corpus could otherwise return FEWER than
@@ -84,24 +161,49 @@ func (s *PgVectorStore) SearchByVector(ctx context.Context, q VectorQuery) ([]Ch
 
 	enableIterativeScan(ctx, tx)
 
-	rows, err := tx.Query(ctx, searchSQL, q.ProjectID, q.SnapshotID, lit, topK)
+	// HYBRID path (ADR-0013): when keyword text is present, run vector ANN + FTS in
+	// one round-trip and combine. Otherwise keep the legacy vector-only path so
+	// direct vector callers (and pre-FTS deployments) are unaffected.
+	if strings.TrimSpace(q.QueryText) != "" {
+		return scanHits(ctx, tx, hybridSQL, true,
+			q.ProjectID, q.SnapshotID, lit, topK, q.QueryText, q.VectorWeight)
+	}
+	return scanHits(ctx, tx, searchSQL, false,
+		q.ProjectID, q.SnapshotID, lit, topK)
+}
+
+// scanHits runs sql and scans the result rows into ChunkHits. When hybrid is true
+// the SELECT carries the extra vscore/kscore columns (the hybrid query); otherwise
+// it is the vector-only SELECT whose score IS the vector similarity.
+func scanHits(ctx context.Context, tx pgx.Tx, sql string, hybrid bool, args ...any) ([]ChunkHit, error) {
+	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgvector: query: %w", err)
 	}
+	defer rows.Close()
 
 	var hits []ChunkHit
 	for rows.Next() {
 		var h ChunkHit
-		if err := rows.Scan(
-			&h.ChunkID, &h.FilePath, &h.StartLine, &h.EndLine, &h.SymbolName,
-			&h.Language, &h.ChunkType, &h.Content, &h.SnapshotID, &h.CommitHash, &h.Score,
-		); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("pgvector: scan: %w", err)
+		if hybrid {
+			if err := rows.Scan(
+				&h.ChunkID, &h.FilePath, &h.StartLine, &h.EndLine, &h.SymbolName,
+				&h.Language, &h.ChunkType, &h.Content, &h.SnapshotID, &h.CommitHash,
+				&h.VectorScore, &h.KeywordScore, &h.Score,
+			); err != nil {
+				return nil, fmt.Errorf("pgvector: scan: %w", err)
+			}
+		} else {
+			if err := rows.Scan(
+				&h.ChunkID, &h.FilePath, &h.StartLine, &h.EndLine, &h.SymbolName,
+				&h.Language, &h.ChunkType, &h.Content, &h.SnapshotID, &h.CommitHash, &h.Score,
+			); err != nil {
+				return nil, fmt.Errorf("pgvector: scan: %w", err)
+			}
+			h.VectorScore = h.Score // vector-only: the single signal is the vector score
 		}
 		hits = append(hits, h)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("pgvector: rows: %w", err)
 	}
