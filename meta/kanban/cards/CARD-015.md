@@ -112,3 +112,15 @@ the domain `Error` so a future OpenAPI-first surface maps cleanly.
 Gates: `go build ./...` + `-tags=integration` OK; `go test ./...` OK;
 `go test -race ./internal/evaluation/...` OK; `go vet ./...` OK;
 `make archcheck` OK. AC-061/062/063/064/090 covered by tests.
+
+---
+
+### Review cycle (kanban)
+
+- **Build gate:** `go build` (+integration) + `go test` + `-race ./internal/evaluation/...` + `go vet` + `make archcheck` PASSED.
+- **Review 1/3 — 7.0** — 0 critical. 3 important (metric correctness): groundedness/hallucination skewed when ExpectedFacts empty; SaveSet dual-publishes EVT-017; hallucination_rate was claim-level (1−groundedness) not answer-level + tautological fixture. → fix.
+- **Review 2/3 — 8.5** — all resolved, crit 0, imp 0. Groundedness skips no-ground-truth; answer-level hallucination (hand-computed fixture); recall dedup; EVT-017 only on insert (in-tx); default per-question timeout. Formula-by-formula verified.
+- **Severity gate:** 8.5 ≥ 8, crit/imp = 0 → success.
+- **AC gate:** PASS — AC-061/062/063/064/090 named tests green; INV-013/014 property-tested.
+- **Deferred minors (follow-up):** align the hallucination-denominator doc (AnswerFacts>0 also required); document the AnswerService cooperative-cancellation contract; persist the real run started_at (currently = completed_at).
+- **Note:** AnswerService port is wired to CTX-003 at the composition root (out of this card's package scope); migration 0009.

@@ -82,13 +82,24 @@ func (s *PgStore) SaveSet(ctx context.Context, es set.EvaluationSet) (err error)
 		if mErr != nil {
 			return fmt.Errorf("evaluation: marshal expected facts: %w", mErr)
 		}
-		if _, err = tx.Exec(ctx, `
+		// RETURNING id yields a row only when the INSERT actually happened; an
+		// existing question hits ON CONFLICT DO NOTHING and returns no rows. We emit
+		// EVT-017 ONLY for newly-inserted questions so a repeated SaveSet of the same
+		// set does not re-publish EvaluationQuestionAdded for every pre-existing
+		// question (dual-publish).
+		var insertedID string
+		if scanErr := tx.QueryRow(ctx, `
 			INSERT INTO evaluation_questions
 				(id, set_id, prompt, expected_sources, expected_facts, expects_no_answer)
 			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (id) DO NOTHING`,
-			q.ID, es.ID, q.Prompt, srcJSON, factsJSON, q.ExpectsNoAnswer); err != nil {
-			return fmt.Errorf("evaluation: insert question: %w", err)
+			ON CONFLICT (id) DO NOTHING
+			RETURNING id`,
+			q.ID, es.ID, q.Prompt, srcJSON, factsJSON, q.ExpectsNoAnswer).Scan(&insertedID); scanErr != nil {
+			if errors.Is(scanErr, pgx.ErrNoRows) {
+				continue // question already persisted; do not re-emit EVT-017
+			}
+			err = fmt.Errorf("evaluation: insert question: %w", scanErr)
+			return err
 		}
 
 		evt, eErr := evtevents.EvaluationQuestionAdded(evtevents.QuestionAddedPayload{

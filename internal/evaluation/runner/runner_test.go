@@ -256,3 +256,50 @@ func (s slowService) Answer(ctx context.Context, _ AnswerRequest) (AnswerResult,
 		return AnswerResult{}, ctx.Err()
 	}
 }
+
+// blockingService blocks forever unless its context is cancelled — it models an
+// adapter that hangs (never returns).
+type blockingService struct{}
+
+func (blockingService) Answer(ctx context.Context, _ AnswerRequest) (AnswerResult, error) {
+	<-ctx.Done()
+	return AnswerResult{}, ctx.Err()
+}
+
+// TestRunner_DefaultTimeoutBoundsHungAdapter verifies that with Options{} (no
+// explicit PerQuestionTimeout) a forever-blocking adapter is still bounded by the
+// default deadline: the questions are recorded as failed and the run completes
+// (partial) instead of hanging. The default is lowered for the test so it runs
+// quickly while still exercising the zero-value defaulting path.
+func TestRunner_DefaultTimeoutBoundsHungAdapter(t *testing.T) {
+	orig := DefaultPerQuestionTimeout
+	DefaultPerQuestionTimeout = 20 * time.Millisecond
+	defer func() { DefaultPerQuestionTimeout = orig }()
+
+	s := buildSet(t, 2)
+	r := newRunner(t, blockingService{}, Options{}) // zero timeout → default applies
+
+	done := make(chan struct{})
+	var res RunResult
+	var err error
+	go func() {
+		res, err = r.Run(context.Background(), s, RunInput{})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not complete; default per-question timeout did not bound the hung adapter")
+	}
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Partial {
+		t.Fatalf("run should be partial when every question times out")
+	}
+	if res.Metrics.QuestionsFailed != 2 || res.Metrics.QuestionsEvaluated != 0 {
+		t.Fatalf("accounting = eval %d / failed %d, want 0/2",
+			res.Metrics.QuestionsEvaluated, res.Metrics.QuestionsFailed)
+	}
+}

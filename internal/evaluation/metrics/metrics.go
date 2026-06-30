@@ -78,8 +78,18 @@ type Metrics struct {
 // Retrieval precision/recall/citation/groundedness are macro-averaged over the
 // questions for which they are defined (a question that retrieved nothing does
 // not contribute to precision; an abstain-expected or failed question is excluded
-// entirely). hallucination_rate is the macro-average of (1 - per-question
-// groundedness), i.e. 1 - answer_groundedness over the answered questions.
+// entirely). Groundedness additionally requires ground-truth facts: ExpectedFacts
+// is OPTIONAL, so a question that asserts facts but carries no expected facts is
+// skipped from the groundedness average (you cannot measure groundedness without
+// ground truth), mirroring how empty retrieved/cited are already skipped.
+//
+// hallucination_rate is the ANSWER-LEVEL fraction (FR-021): answered questions
+// WITH ground truth that contain at least one unsupported fact, over all answered
+// questions WITH ground truth. An "unsupported fact" is an AnswerFact not found in
+// ExpectedFacts (the same matching used for groundedness). Questions without
+// ExpectedFacts are not measurable and excluded from both numerator and
+// denominator.
+//
 // no_answer_accuracy is the fraction of evaluated questions whose abstain
 // decision matched expectation.
 func Calculate(in Inputs) Metrics {
@@ -93,6 +103,8 @@ func Calculate(in Inputs) Metrics {
 		recSum, recN       float64
 		citSum, citN       float64
 		groundSum, groundN float64
+		hallUnsupported    float64 // answered+grounded questions with >=1 unsupported fact
+		hallN              float64 // answered+grounded questions (the denominator)
 		noAnsCorrect       float64
 		noAnsN             float64
 		latSum, latN       float64
@@ -130,9 +142,12 @@ func Calculate(in Inputs) Metrics {
 			precSum += float64(hit) / float64(n)
 			precN++
 		}
-		if n := len(o.ExpectedSources); n > 0 {
+		// Recall denominator is the DISTINCT expected-source count so a question
+		// that lists the same ref twice is not penalised (matchedDistinct dedups
+		// the numerator too).
+		if expSet := toSet(o.ExpectedSources); len(expSet) > 0 {
 			matched := matchedDistinct(o.ExpectedSources, toSet(o.RetrievedSources))
-			recSum += float64(matched) / float64(n)
+			recSum += float64(matched) / float64(len(expSet))
 			recN++
 		}
 		if n := len(o.CitedSources); n > 0 {
@@ -140,10 +155,18 @@ func Calculate(in Inputs) Metrics {
 			citSum += float64(hit) / float64(n)
 			citN++
 		}
-		if n := len(o.AnswerFacts); n > 0 {
+		// Groundedness/hallucination require BOTH asserted facts and ground-truth
+		// facts. ExpectedFacts is optional; without it the question is not
+		// measurable and contributes to neither metric.
+		if nf := len(o.AnswerFacts); nf > 0 && len(o.ExpectedFacts) > 0 {
 			grounded := countIn(o.AnswerFacts, toSet(o.ExpectedFacts))
-			groundSum += float64(grounded) / float64(n)
+			groundSum += float64(grounded) / float64(nf)
 			groundN++
+
+			hallN++
+			if grounded < nf { // at least one asserted fact is unsupported
+				hallUnsupported++
+			}
 		}
 	}
 
@@ -152,9 +175,7 @@ func Calculate(in Inputs) Metrics {
 	m.RetrievalRecall = safeAvg(recSum, recN)
 	m.CitationAccuracy = safeAvg(citSum, citN)
 	m.AnswerGroundedness = safeAvg(groundSum, groundN)
-	if groundN > 0 {
-		m.HallucinationRate = 1 - m.AnswerGroundedness
-	}
+	m.HallucinationRate = safeAvg(hallUnsupported, hallN)
 	m.NoAnswerAccuracy = safeAvg(noAnsCorrect, noAnsN)
 	m.AvgLatencyMS = safeAvg(latSum, latN)
 	m.EmbeddingCostUSD = costSum

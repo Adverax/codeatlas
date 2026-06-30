@@ -1,0 +1,92 @@
+version: 1
+generated_at: "2026-06-30T00:00:00Z"
+target: "CARD-015 cycle 2 — branch card/015-evaluation (internal/evaluation/**, migration 0009)"
+overall_score: 8.5
+risk_level: low
+review_lane: fast
+reviewer: forge:review
+
+coverage:
+  read:
+    - internal/evaluation/metrics/metrics.go
+    - internal/evaluation/metrics/metrics_test.go
+    - internal/evaluation/pgstore.go
+    - internal/evaluation/events/events.go
+    - internal/evaluation/runner/runner.go
+    - internal/evaluation/runner/runner_test.go
+    - internal/evaluation/set/evaluationset.go
+    - internal/evaluation/set/evaluationset_test.go
+    - internal/evaluation/integration_test.go
+    - internal/platform/migrate/migrations/0009_evaluation.up.sql
+    - internal/platform/migrate/migrations/0009_evaluation.down.sql
+  not_reached:
+    - internal/evaluation/doc.go
+  confidence: high
+metrics:
+  diff: { files: 13, added: 1945, removed: 7 }
+  tests_cover_change: true
+  hotspots: []
+  cochange_missing: []
+
+root_causes:
+  - id: RC-1
+    title: "hallucination denominator proxies 'answered' as len(AnswerFacts)>0, diverging from doc/AC"
+    finding_ids: [F-001]
+
+findings:
+  - id: F-001
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/evaluation/metrics/metrics.go
+    line: 161
+    title: "Hallucination denominator drops answered+ground-truth questions with zero AnswerFacts"
+    description: |
+      The hall denominator (hallN) requires len(AnswerFacts)>0 AND len(ExpectedFacts)>0.
+      The function doc (lines 86-91) says only questions WITHOUT ExpectedFacts are
+      excluded. An answered question that has ground truth but produced no extractable
+      facts is therefore dropped from the denominator, inflating the rate in that edge.
+    suggestion: |
+      Either align the doc to state AnswerFacts>0 is also required, or use
+      !PredictedNoAnswer && len(ExpectedFacts)>0 as the denominator and count
+      zero-fact answers as non-hallucinating.
+    confidence: high
+    source: static
+    root_cause: RC-1
+    status: open
+    fixed_in: null
+    dismissed_reason: null
+  - id: F-002
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/evaluation/runner/runner.go
+    line: 246
+    title: "Per-question timeout only bounds ctx-cooperative adapters"
+    description: |
+      The deadline is a context.WithTimeout around a synchronous Answer call. A real
+      adapter that ignores ctx cancellation would still block the run; Go cannot
+      forcibly abort the goroutine. Production CTX-003 adapter uses ctx-aware pgx/HTTP,
+      so it is bounded in practice; the test models a ctx-cooperative hang.
+    suggestion: |
+      Document the cooperative-cancellation requirement on the AnswerService port.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open
+  - id: F-003
+    severity: low
+    category: tech-debt
+    type: risk
+    file: internal/evaluation/pgstore.go
+    line: 214
+    title: "Run row started_at = completed_at = now()"
+    description: |
+      SaveRun binds $8 to both started_at and completed_at, so the persisted run row
+      loses the real start time (which is present in the EvaluationStarted event).
+    suggestion: |
+      Thread the real run start timestamp through RunResult and persist it as started_at.
+    confidence: high
+    source: static
+    root_cause: null
+    status: open

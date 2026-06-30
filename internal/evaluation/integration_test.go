@@ -57,6 +57,31 @@ func TestIntegration_Evaluation_Persistence(t *testing.T) {
 		t.Fatalf("SaveSet: %v", err)
 	}
 
+	// EVT-017 was emitted exactly once for the question.
+	var added int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM outbox_events WHERE event_type = 'evaluation.evaluation_question_added' AND aggregate_id = $1`,
+		es.ID).Scan(&added); err != nil {
+		t.Fatalf("count question-added outbox: %v", err)
+	}
+	if added != 1 {
+		t.Fatalf("EvaluationQuestionAdded outbox rows after first SaveSet = %d, want 1", added)
+	}
+
+	// A second SaveSet of the SAME questions must NOT re-publish EVT-017: the
+	// question already exists (ON CONFLICT DO NOTHING) so no new event is written.
+	if err := store.SaveSet(ctx, es); err != nil {
+		t.Fatalf("second SaveSet: %v", err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM outbox_events WHERE event_type = 'evaluation.evaluation_question_added' AND aggregate_id = $1`,
+		es.ID).Scan(&added); err != nil {
+		t.Fatalf("re-count question-added outbox: %v", err)
+	}
+	if added != 1 {
+		t.Fatalf("EvaluationQuestionAdded outbox rows after second SaveSet = %d, want 1 (no dual-publish)", added)
+	}
+
 	loaded, err := store.LoadSet(ctx, es.ID)
 	if err != nil {
 		t.Fatalf("LoadSet: %v", err)

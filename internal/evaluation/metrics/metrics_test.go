@@ -35,7 +35,9 @@ func approx(t *testing.T, name string, got, want float64) {
 //	recall        = (0.5 + 1.0)/2          = 0.75
 //	citation      = (1.0 + 0.5)/2          = 0.75
 //	groundedness  = (0.5 + 1.0)/2          = 0.75
-//	hallucination = 1 - 0.75               = 0.25
+//	hallucination = answer-level: Q1 has an unsupported fact (f2 ∉ {f1,f3}) so it
+//	    counts; Q2's only fact g1 is supported so it does not. Both have ground
+//	    truth → denominator 2 → rate = 1/2 = 0.5.
 //	no_answer_acc = 3 correct / 3 evaluated = 1.0
 //	avg_latency   = (100 + 200 + 50)/3     = 116.6666667
 //	embed_cost    = 0.01 + 0.02 + 0.005    = 0.035
@@ -83,7 +85,7 @@ func TestCalculate_KnownFixture(t *testing.T) {
 	approx(t, "retrieval_recall", m.RetrievalRecall, 0.75)
 	approx(t, "citation_accuracy", m.CitationAccuracy, 0.75)
 	approx(t, "answer_groundedness", m.AnswerGroundedness, 0.75)
-	approx(t, "hallucination_rate", m.HallucinationRate, 0.25)
+	approx(t, "hallucination_rate", m.HallucinationRate, 0.5)
 	approx(t, "no_answer_accuracy", m.NoAnswerAccuracy, 1.0)
 	approx(t, "avg_latency_ms", m.AvgLatencyMS, (100.0+200.0+50.0)/3.0)
 	approx(t, "indexing_time_ms", m.IndexingTimeMS, 5000)
@@ -107,6 +109,69 @@ func TestCalculate_NoAnswerAccuracy_MixedDecisions(t *testing.T) {
 	}}
 	m := Calculate(in)
 	approx(t, "no_answer_accuracy", m.NoAnswerAccuracy, 0.5)
+}
+
+// TestCalculate_EmptyExpectedFacts_DoesNotDragGroundedness verifies that a
+// question which asserts answer facts but carries NO expected facts (ExpectedFacts
+// is optional) is excluded from groundedness and hallucination rather than scoring
+// 0. Q1 is fully grounded with ground truth; Q2 has answer facts but no ground
+// truth and must be skipped, so groundedness stays 1.0 and hallucination 0.0.
+func TestCalculate_EmptyExpectedFacts_DoesNotDragGroundedness(t *testing.T) {
+	in := Inputs{Outcomes: []Outcome{
+		{ // Q1: grounded, with ground truth
+			ExpectedSources: []string{"a"},
+			ExpectedFacts:   []string{"f1"},
+			AnswerFacts:     []string{"f1"},
+		},
+		{ // Q2: asserts facts but NO expected facts → not measurable, skip
+			ExpectedSources: []string{"b"},
+			ExpectedFacts:   nil,
+			AnswerFacts:     []string{"g1", "g2"},
+		},
+	}}
+	m := Calculate(in)
+	approx(t, "answer_groundedness", m.AnswerGroundedness, 1.0)
+	approx(t, "hallucination_rate", m.HallucinationRate, 0.0)
+}
+
+// TestCalculate_HallucinationRate_AnswerLevel checks the FR-021 answer-level
+// definition with a HAND-COMPUTED expectation: of the answered questions that have
+// ground truth, the fraction with >=1 unsupported fact. Q1 has an unsupported fact
+// (counts); Q2 is fully supported (does not); Q3 has answer facts but no ground
+// truth (excluded from both numerator and denominator). rate = 1/2 = 0.5.
+func TestCalculate_HallucinationRate_AnswerLevel(t *testing.T) {
+	in := Inputs{Outcomes: []Outcome{
+		{ // Q1: f2 unsupported → counts
+			ExpectedSources: []string{"a"},
+			ExpectedFacts:   []string{"f1"},
+			AnswerFacts:     []string{"f1", "f2"},
+		},
+		{ // Q2: fully supported → does not count
+			ExpectedSources: []string{"b"},
+			ExpectedFacts:   []string{"g1", "g2"},
+			AnswerFacts:     []string{"g1", "g2"},
+		},
+		{ // Q3: no ground truth → not measurable, excluded entirely
+			ExpectedSources: []string{"c"},
+			AnswerFacts:     []string{"h1"},
+		},
+	}}
+	m := Calculate(in)
+	approx(t, "hallucination_rate", m.HallucinationRate, 0.5)
+}
+
+// TestCalculate_Recall_DedupsExpected ensures the recall denominator uses the
+// DISTINCT expected-source count: a question listing the same ref twice that is
+// retrieved must score recall 1.0, not 0.5.
+func TestCalculate_Recall_DedupsExpected(t *testing.T) {
+	in := Inputs{Outcomes: []Outcome{
+		{
+			ExpectedSources:  []string{"a", "a"},
+			RetrievedSources: []string{"a"},
+		},
+	}}
+	m := Calculate(in)
+	approx(t, "retrieval_recall", m.RetrievalRecall, 1.0)
 }
 
 // TestCalculate_Empty returns a zero-valued suite (no division by zero) for a run

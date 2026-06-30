@@ -73,11 +73,19 @@ func (noopObserver) EvaluationStarted(context.Context, string, string, int)     
 func (noopObserver) QuestionEvaluated(context.Context, string, string, time.Duration, bool) {}
 func (noopObserver) EvaluationCompleted(context.Context, string, string, metrics.Metrics)   {}
 
+// DefaultPerQuestionTimeout bounds a single question's pipeline call when Options
+// leaves PerQuestionTimeout unset (zero). Without a non-zero default an adapter
+// that blocks forever would stall the whole run (only errors/panics are isolated),
+// so New applies this value when none is given. It is a var so callers (and tests)
+// can adjust the default; per-run overrides go through Options.PerQuestionTimeout.
+var DefaultPerQuestionTimeout = 30 * time.Second
+
 // Options tune the runner.
 type Options struct {
 	// PerQuestionTimeout bounds a single question's pipeline call so one slow
 	// question cannot stall the whole run; a timeout records the question as failed
-	// and the run continues (AC-064). Zero disables the per-question bound.
+	// and the run continues (AC-064). Zero/unset applies DefaultPerQuestionTimeout
+	// so a hung adapter can never block the run indefinitely.
 	PerQuestionTimeout time.Duration
 }
 
@@ -98,6 +106,9 @@ func New(answer AnswerService, obs Observer, opts Options) (*Runner, error) {
 	}
 	if obs == nil {
 		obs = noopObserver{}
+	}
+	if opts.PerQuestionTimeout <= 0 {
+		opts.PerQuestionTimeout = DefaultPerQuestionTimeout
 	}
 	return &Runner{answer: answer, obs: obs, opts: opts, now: time.Now}, nil
 }

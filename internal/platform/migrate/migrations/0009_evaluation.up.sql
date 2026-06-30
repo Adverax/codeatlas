@@ -42,7 +42,9 @@ CREATE TABLE IF NOT EXISTS evaluation_runs (
     id                  UUID        PRIMARY KEY,
     set_id              UUID        NOT NULL REFERENCES evaluation_sets (id) ON DELETE CASCADE,
     project_id          UUID        NOT NULL,
-    status              TEXT        NOT NULL,            -- 'running' | 'completed'
+    -- Runs are persisted only after completion, so status is always 'completed'.
+    status              TEXT        NOT NULL,
+    CONSTRAINT evaluation_runs_status_completed CHECK (status = 'completed'),
     partial             BOOLEAN     NOT NULL DEFAULT FALSE,
     questions_total     INTEGER     NOT NULL DEFAULT 0,
     questions_failed    INTEGER     NOT NULL DEFAULT 0,
