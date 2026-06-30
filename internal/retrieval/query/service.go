@@ -37,6 +37,17 @@ type Observer interface {
 	ContextAssembly(ctx context.Context, projectID string, tokens int)
 }
 
+// Reranker is the OPTIONAL reranking seam (CARD-009, COMP-019, ADR-0004). When set,
+// the service calls Apply between retrieval and context assembly to reorder the
+// hybrid hits by question relevance (EXT-004). Apply NEVER returns an error: the
+// reranker ACL (internal/retrieval/rerank) owns graceful degradation — EXT-004
+// absent, unreachable, or over the NFR-004 budget falls back to the raw FR-011
+// hybrid order — so reranking can never fail a query (AC-035). It is nil in
+// deployments without EXT-004 configured (the read path then uses the raw order).
+type Reranker interface {
+	Apply(ctx context.Context, projectID, question string, hits []search.ChunkHit) []search.ChunkHit
+}
+
 // Generator is the answer-generation seam (CARD-007, COMP-021). It consumes the
 // assembled context and produces a cited answer, enforcing the AGG-004 invariants:
 // INV-009 (an answered answer carries >=1 citation) and INV-010 (insufficient
@@ -129,6 +140,11 @@ type Options struct {
 	// embedding/LLM sub-timeouts. Only applied when a Generator is configured (the
 	// read-path-only deployment is not answer-bounded). Defaults to 10s.
 	AnswerBudget time.Duration
+	// Reranker is the OPTIONAL reranking stage (CARD-009, ADR-0004). Nil disables
+	// reranking (raw FR-011 hybrid order is used). It is wired in at construction;
+	// passing a configured *rerank.Stage enables EXT-004 reranking with graceful
+	// fallback. It does not participate in normalization.
+	Reranker Reranker
 }
 
 func (o Options) normalized() Options {
@@ -151,6 +167,7 @@ func (o Options) normalized() Options {
 type Service struct {
 	convs     Store
 	retriever Retriever
+	reranker  Reranker
 	assembler *assembly.Assembler
 	obs       Observer
 	gen       Generator
@@ -218,6 +235,7 @@ func NewService(convs Store, retriever Retriever, assembler *assembly.Assembler,
 	return &Service{
 		convs:     convs,
 		retriever: retriever,
+		reranker:  opts.Reranker,
 		assembler: assembler,
 		obs:       obs,
 		gen:       gen,
@@ -322,6 +340,15 @@ func (s *Service) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (S
 		return SubmitQuestionResult{}, fmt.Errorf("query: retrieve: %w", err)
 	}
 	s.obs.RetrievalQuery(ctx, in.ProjectID, time.Since(start), len(hits))
+
+	// Optional reranking (CARD-009, COMP-019, ADR-0004): reorder the hybrid hits by
+	// question relevance via EXT-004 before assembly. The reranker ACL degrades
+	// gracefully — when EXT-004 is absent, unreachable, or over the NFR-004 budget it
+	// returns the raw FR-011 order — so this step never returns an error and never
+	// fails the query (AC-035).
+	if s.reranker != nil {
+		hits = s.reranker.Apply(ctx, in.ProjectID, resolved.Text, hits)
+	}
 
 	// Assemble a token-budgeted context, reserving budget for the prior turns so
 	// the combined prompt stays within budget (FR-013 + FR-023).

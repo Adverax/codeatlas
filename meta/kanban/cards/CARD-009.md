@@ -70,4 +70,42 @@ Integration-test the graceful degradation path by simulating EXT-004 being unrea
 
 ## Worktree notes
 
-—
+### 2026-06-30 — Reranking ACL implemented (COMP-019, FR-012, ADR-0004, NFR-004)
+
+New package `internal/retrieval/rerank/**` (owned by this card to avoid conflicts
+with CARD-011/CARD-013):
+
+- **Port:** `Reranker.Rerank(ctx, Request) ([]search.ChunkHit, error)` — re-orders
+  the hybrid candidates by question relevance.
+- **EXT-004 adapter:** `RESTReranker` (`rest.go`) over a Cohere/Jina-compatible
+  cross-encoder rerank API (`POST {model,query,documents,top_n} -> {results:[{index,
+  relevance_score}]}`). Sends per-chunk metadata (file path/type, symbol, language)
+  in the document text so the cross-encoder weighs file type + symbol relevance
+  (FR-012). Resilient: bounded per-attempt timeout, bounded retry w/ backoff,
+  4xx fail-fast, 5xx/429/transport transient → `*UnavailableError`.
+- **Stage (fallback invariant):** `Stage.Apply` NEVER errors. Fallback paths to raw
+  FR-011 hybrid order: nil stage / nil reranker (no EXT-004), ≤1 candidate, EXT-004
+  error/unreachable, over-budget (NFR-004 hard `context.WithTimeout`), malformed
+  response. Caps to `MaxCandidates` (≤50, FR-012); overflow tail keeps raw order.
+- **Observability:** successful rerank records `reranking_latency` via the existing
+  `collector.Reranking` seam (Observer); failures logged, not recorded.
+
+**Wiring seam (smallest edit):** `internal/retrieval/query/service.go` gained an
+optional `Reranker` interface (`Apply(ctx,projectID,question,hits) []ChunkHit`, no
+error), an additive `Options.Reranker` field, a `reranker` struct field, and ONE
+step between `Retrieve` and `Assemble`. Query does NOT import the rerank package
+(structural satisfaction), so no coupling with CARD-011/013. `generation` untouched.
+
+**Config knob (additive):** `config.RerankerConfig` (endpoint/api_key/model/budget/
+call_timeout/max_retries/max_candidates) + `CODEATLAS_RERANKER_*` env + validation.
+Endpoint empty ⇒ reranking disabled (ADR-0004 optional).
+
+**Tests:** AC-034 elevates handler Go files over utility files; AC-035 graceful
+degradation on provider error AND unreachable REST endpoint; absent-reranker raw
+order unchanged; over-budget + malformed-response fallback; latency recorded on
+success; REST reorder/partial/retry/4xx/exhaustion; NFR-004 p95 ≤2s over 50
+candidates + `BenchmarkReranking`; config env/validation. Fake reranker provided.
+
+**Gates:** `go build ./...` (+`-tags=integration`), `go test ./...`, `go test -race`
+(rerank), `go vet ./...`, `make archcheck` all green. NFR-007 respected (only
+intra-context `search` + observability carve-out imports).

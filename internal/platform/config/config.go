@@ -31,6 +31,7 @@ type Config struct {
 	Auth      AuthConfig      `yaml:"auth"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Search    SearchConfig    `yaml:"search"`
+	Reranker  RerankerConfig  `yaml:"reranker"`
 	LLM       LLMConfig       `yaml:"llm"`
 	// WorkerPoolSize bounds the number of concurrent worker loops in the pool
 	// (NFR-008): how many IngestionJobs run concurrently across the process.
@@ -158,6 +159,31 @@ type SearchConfig struct {
 	HybridIdentifierVectorWeight float64 `yaml:"hybrid_identifier_vector_weight"`
 }
 
+// RerankerConfig configures the EXT-004 reranker ACL (COMP-019, ADR-0004, FR-012).
+// The reranker is OPTIONAL (ADR-0004 optional_with_fallback): when Endpoint is empty
+// the reranking stage is disabled and retrieval returns the raw hybrid scores
+// (FR-011); when EXT-004 is unreachable or exceeds Budget at runtime the pipeline
+// degrades to the same raw order (AC-035). The APIKey is read from the environment
+// and is never logged.
+type RerankerConfig struct {
+	// Endpoint is the rerank API URL. Empty disables reranking (the no-EXT-004
+	// deployment of ADR-0004).
+	Endpoint string `yaml:"endpoint"`
+	// APIKey is the bearer token for the rerank API (optional; never logged).
+	APIKey string `yaml:"api_key"`
+	// Model is the reranker (cross-encoder) model identifier.
+	Model string `yaml:"model"`
+	// Budget is the hard wall-clock cap on a single reranking call (NFR-004 p95 ≤2s).
+	// Exceeding it falls back to the raw hybrid order.
+	Budget time.Duration `yaml:"budget"`
+	// CallTimeout caps a single EXT-004 HTTP attempt.
+	CallTimeout time.Duration `yaml:"call_timeout"`
+	// MaxRetries is the number of additional attempts after a transient failure.
+	MaxRetries int `yaml:"max_retries"`
+	// MaxCandidates caps how many top candidates are sent to EXT-004 (FR-012: ≤50).
+	MaxCandidates int `yaml:"max_candidates"`
+}
+
 // LLMConfig configures the EXT-002 answer-generation provider (COMP-021, CARD-007).
 // When Endpoint is empty the answer generator is disabled and the retrieval read
 // path returns only the assembled context (no LLM call) — so the service runs in
@@ -233,6 +259,13 @@ func Default() Config {
 			HybridVectorWeight:           0.6,
 			HybridIdentifierVectorWeight: 0.3,
 		},
+		Reranker: RerankerConfig{
+			Model:         "rerank-english-v3.0",
+			Budget:        2 * time.Second,
+			CallTimeout:   2 * time.Second,
+			MaxRetries:    1,
+			MaxCandidates: 50,
+		},
 		LLM: LLMConfig{
 			Model:        "gpt-4o-mini",
 			MaxTokens:    1024,
@@ -304,6 +337,10 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 	setString(&cfg.Embedding.APIKey, getenv("CODEATLAS_EMBEDDING_API_KEY"))
 	setString(&cfg.Embedding.Model, getenv("CODEATLAS_EMBEDDING_MODEL"))
 
+	setString(&cfg.Reranker.Endpoint, getenv("CODEATLAS_RERANKER_ENDPOINT"))
+	setString(&cfg.Reranker.APIKey, getenv("CODEATLAS_RERANKER_API_KEY"))
+	setString(&cfg.Reranker.Model, getenv("CODEATLAS_RERANKER_MODEL"))
+
 	setString(&cfg.LLM.Endpoint, getenv("CODEATLAS_LLM_ENDPOINT"))
 	setString(&cfg.LLM.APIKey, getenv("CODEATLAS_LLM_API_KEY"))
 	setString(&cfg.LLM.Model, getenv("CODEATLAS_LLM_MODEL"))
@@ -323,6 +360,8 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_REDIS_WRITE_TIMEOUT", &cfg.Redis.WriteTimeout},
 		{"CODEATLAS_RELAY_POLL_INTERVAL", &cfg.Relay.PollInterval},
 		{"CODEATLAS_EMBEDDING_CALL_TIMEOUT", &cfg.Embedding.CallTimeout},
+		{"CODEATLAS_RERANKER_BUDGET", &cfg.Reranker.Budget},
+		{"CODEATLAS_RERANKER_CALL_TIMEOUT", &cfg.Reranker.CallTimeout},
 		{"CODEATLAS_LLM_CALL_TIMEOUT", &cfg.LLM.CallTimeout},
 		{"CODEATLAS_LLM_ANSWER_BUDGET", &cfg.LLM.AnswerBudget},
 	} {
@@ -352,6 +391,8 @@ func applyEnv(cfg *Config, getenv Getenv) error {
 		{"CODEATLAS_EMBEDDING_CONCURRENCY", &cfg.Embedding.Concurrency},
 		{"CODEATLAS_EMBEDDING_MAX_CONCURRENCY", &cfg.Embedding.MaxConcurrency},
 		{"CODEATLAS_EMBEDDING_MAX_RETRIES", &cfg.Embedding.MaxRetries},
+		{"CODEATLAS_RERANKER_MAX_RETRIES", &cfg.Reranker.MaxRetries},
+		{"CODEATLAS_RERANKER_MAX_CANDIDATES", &cfg.Reranker.MaxCandidates},
 		{"CODEATLAS_LLM_MAX_TOKENS", &cfg.LLM.MaxTokens},
 		{"CODEATLAS_LLM_MAX_RETRIES", &cfg.LLM.MaxRetries},
 	} {
@@ -402,6 +443,8 @@ func (c Config) Validate() error {
 		"redis.read_timeout":       c.Redis.ReadTimeout,
 		"redis.write_timeout":      c.Redis.WriteTimeout,
 		"relay.poll_interval":      c.Relay.PollInterval,
+		"reranker.budget":          c.Reranker.Budget,
+		"reranker.call_timeout":    c.Reranker.CallTimeout,
 		"llm.call_timeout":         c.LLM.CallTimeout,
 		"llm.answer_budget":        c.LLM.AnswerBudget,
 	}
@@ -423,6 +466,7 @@ func (c Config) Validate() error {
 		"embedding.batch_size":    c.Embedding.BatchSize,
 		"embedding.concurrency":   c.Embedding.Concurrency,
 		"embedding.max_retries":   c.Embedding.MaxRetries,
+		"reranker.max_candidates": c.Reranker.MaxCandidates,
 		"llm.max_tokens":          c.LLM.MaxTokens,
 	}
 	for name, v := range positiveInts {
@@ -443,6 +487,10 @@ func (c Config) Validate() error {
 	// llm.max_retries == 0 is valid (no retries); only a negative value is rejected.
 	if c.LLM.MaxRetries < 0 {
 		return fmt.Errorf("config: llm.max_retries must be >= 0, got %d", c.LLM.MaxRetries)
+	}
+	// reranker.max_retries == 0 is valid (no retries); only a negative value is rejected.
+	if c.Reranker.MaxRetries < 0 {
+		return fmt.Errorf("config: reranker.max_retries must be >= 0, got %d", c.Reranker.MaxRetries)
 	}
 	if c.DB.MinConns < 0 {
 		return fmt.Errorf("config: db.min_conns must be >= 0, got %d", c.DB.MinConns)

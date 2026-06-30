@@ -81,6 +81,53 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	}
 }
 
+func TestLoad_RerankerEnvOverrides(t *testing.T) {
+	cfg, err := Load(envFromMap(map[string]string{
+		"CODEATLAS_DB_DSN":                  "postgres://x",
+		"CODEATLAS_REDIS_URL":               "redis://x",
+		"CODEATLAS_RERANKER_ENDPOINT":       "https://rerank.example/v1/rerank",
+		"CODEATLAS_RERANKER_MODEL":          "rerank-multilingual-v3.0",
+		"CODEATLAS_RERANKER_BUDGET":         "1500ms",
+		"CODEATLAS_RERANKER_MAX_CANDIDATES": "30",
+	}))
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if cfg.Reranker.Endpoint != "https://rerank.example/v1/rerank" {
+		t.Errorf("Reranker.Endpoint = %q", cfg.Reranker.Endpoint)
+	}
+	if cfg.Reranker.Model != "rerank-multilingual-v3.0" {
+		t.Errorf("Reranker.Model = %q", cfg.Reranker.Model)
+	}
+	if cfg.Reranker.Budget != 1500*time.Millisecond {
+		t.Errorf("Reranker.Budget = %s, want 1.5s", cfg.Reranker.Budget)
+	}
+	if cfg.Reranker.MaxCandidates != 30 {
+		t.Errorf("Reranker.MaxCandidates = %d, want 30", cfg.Reranker.MaxCandidates)
+	}
+}
+
+func TestLoad_RerankerDefaultsDisabled(t *testing.T) {
+	cfg, err := Load(envFromMap(map[string]string{
+		"CODEATLAS_DB_DSN":    "postgres://x",
+		"CODEATLAS_REDIS_URL": "redis://x",
+	}))
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	// Optional (ADR-0004): no endpoint by default => reranking disabled, but the
+	// safety knobs still carry positive defaults so Validate passes.
+	if cfg.Reranker.Endpoint != "" {
+		t.Errorf("Reranker.Endpoint = %q, want empty (disabled by default)", cfg.Reranker.Endpoint)
+	}
+	if cfg.Reranker.Budget != 2*time.Second {
+		t.Errorf("Reranker.Budget = %s, want 2s default", cfg.Reranker.Budget)
+	}
+	if cfg.Reranker.MaxCandidates != 50 {
+		t.Errorf("Reranker.MaxCandidates = %d, want 50 default", cfg.Reranker.MaxCandidates)
+	}
+}
+
 func TestLoad_InvalidDuration(t *testing.T) {
 	_, err := Load(envFromMap(map[string]string{
 		"CODEATLAS_DB_DSN":              "postgres://x",
@@ -162,6 +209,10 @@ func TestValidate_PositiveConstraints(t *testing.T) {
 		{"zero llm answer budget", func(c *Config) { c.LLM.AnswerBudget = 0 }},
 		{"zero llm max tokens", func(c *Config) { c.LLM.MaxTokens = 0 }},
 		{"negative llm max retries", func(c *Config) { c.LLM.MaxRetries = -1 }},
+		{"zero reranker budget", func(c *Config) { c.Reranker.Budget = 0 }},
+		{"zero reranker call timeout", func(c *Config) { c.Reranker.CallTimeout = 0 }},
+		{"zero reranker max candidates", func(c *Config) { c.Reranker.MaxCandidates = 0 }},
+		{"negative reranker max retries", func(c *Config) { c.Reranker.MaxRetries = -1 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
