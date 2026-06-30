@@ -1,15 +1,13 @@
 wave: 7
 mode: interactive
-status: pending_confirmation
-active: []
+active:
+  - {id: CARD-007, phase: implementation, branch: card/007-answer-generation, worktree: ../codeatlas-card-007, started: 2026-06-30T07:06:00Z}
+  - {id: CARD-008, phase: implementation, branch: card/008-hybrid-search, worktree: ../codeatlas-card-008, started: 2026-06-30T07:06:00Z}
 completed_waves:
-  - {wave: 1, cards: [CARD-001], smoke_test: pass}
-  - {wave: 2, cards: [CARD-002, CARD-016], smoke_test: pass}
-  - {wave: 3, cards: [CARD-003], smoke_test: pass}
-  - {wave: 4, cards: [CARD-004], smoke_test: pass}
-  - {wave: 5, cards: [CARD-005, CARD-017], smoke_test: pass}
-  - {wave: 6, cards: [CARD-006, CARD-012, CARD-010], smoke_test: pass}
-next_wave:
-  wave: 7
-  cards: [CARD-007, CARD-008]   # both depend on CARD-006 (done); parallel (both touch internal/retrieval — file-boundary coord)
-last_updated: 2026-06-30T03:11:53Z
+  - {wave: 1, cards: [CARD-001]}
+  - {wave: 2, cards: [CARD-002, CARD-016]}
+  - {wave: 3, cards: [CARD-003]}
+  - {wave: 4, cards: [CARD-004]}
+  - {wave: 5, cards: [CARD-005, CARD-017]}
+  - {wave: 6, cards: [CARD-006, CARD-012, CARD-010]}
+last_updated: 2026-06-30T07:06:00Z

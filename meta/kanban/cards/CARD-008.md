@@ -1,6 +1,6 @@
 # CARD-008: Hybrid search (FTS + pgvector HNSW)
 
-**Status:** ready
+**Status:** in_progress
 **Priority:** P2
 **Category:** feature
 **Estimate:** 2d
@@ -8,11 +8,11 @@
 **Skill:** golang-pro
 **TDD:** —
 **Branch:** card/008-hybrid-search
-**Worktree:** —
+**Worktree:** ../codeatlas-card-008
 **Source:** meta/architecture/handoff.md#increment-2
 **Depends on:** CARD-006
 **Review score:** —
-**Started:** —
+**Started:** 2026-06-30T07:06:00Z
 **Closed:** —
 **Actual:** —
 **Merge commit:** —
