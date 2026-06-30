@@ -80,4 +80,36 @@ The Memory Retrieval API (`internal/agentmemory/api/**.go`, COMP-025) exposes a 
 
 ## Worktree notes
 
-—
+**2026-06-30 — Implemented (golang-pro).** Built the standalone CTX-004 Agent
+Memory bounded context under `internal/agentmemory/` (replaced the doc.go stub),
+covering FR-022. FR-023 (short-term conversational context, AC-069/AC-070) was
+already delivered by the Conversation aggregate in CTX-003 (`internal/retrieval/
+query/conversation.go`); not duplicated here per ADR-0008 lifecycle separation.
+
+Layers (ports & adapters, DDD):
+- `memory/` — AGG-005 aggregate. INV-011 (no persist without ≥1 source citation)
+  and INV-012 (require memory_type/content/source/confidence + confidence-threshold
+  gate, default min = medium) enforced in the constructor. Idempotency key =
+  sha256(content) + sha256(sorted citation set) (AC-067). Property tests
+  `TestProperty_INV011_*` and `TestProperty_INV012_*`.
+- `service/` — COMP-024 Agent Memory Service: StoreAgentMemory confirms citations
+  reference real chunks (drops unconfirmed), validates the aggregate, upserts
+  idempotently, emits AgentMemoryStored. AC tests AC-065/066/067/068 pass.
+- `store/` — COMP-026 pgx adapter implementing service.Repository,
+  service.CitationValidator (reads `ingestion_chunks` via raw SQL — ADR-0007
+  shared_db read, no Go import), api.RetrievalPort, plus MarkCitationsStale for
+  prune handling. Also an `InMemory` adapter for infra-free unit tests.
+- `api/` — COMP-025 Memory Retrieval API: the published in-process `RetrievalPort`
+  CTX-003 consumes (CTX-003 wiring intentionally out of scope).
+- Migration **0008** (`0008_agent_memory.{up,down}.sql`): `agent_memory` +
+  `agent_memory_citations` (no FK to ingestion_chunks so retention prunes mark
+  citations stale rather than cascade-delete the entry). CARD-015 uses 0009.
+
+Note: the card body's 5 memory_type values (architecture_decision, business_rule,
+convention, glossary_term, known_risk) were used as authoritative (AC-068);
+differs from the alternate set in the task brief (project_convention/user_preference).
+
+Gates: `go build ./...` OK; `go vet ./...` OK; `go vet -tags=integration
+./internal/agentmemory/...` OK; `go test ./...` OK; `go test -race
+./internal/agentmemory/...` OK; `make archcheck` OK (0 cross-context violations).
+Integration tests are `//go:build integration` + skip without CODEATLAS_DB_DSN.
